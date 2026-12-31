@@ -3361,6 +3361,65 @@ input[type="datetime-local"].tf-input::-webkit-calendar-picker-indicator:hover {
     border-radius: 2px;
 }
 
+.import-guides {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.import-guide__ai-summary {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 8px 6px 12px;
+    list-style: none;
+}
+
+.import-guide__ai-summary::-webkit-details-marker {
+    display: none;
+}
+
+.import-guide__ai-summary::before {
+    content: '';
+    flex: none;
+    width: 0;
+    height: 0;
+    border-top: 4px solid transparent;
+    border-bottom: 4px solid transparent;
+    border-left: 5px solid var(--tf-accent);
+    transition: transform 150ms ease;
+}
+
+.import-guide[open] > .import-guide__ai-summary::before {
+    transform: rotate(90deg);
+}
+
+.import-guide__summary-row {
+    display: flex;
+    flex: 1 1 auto;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+}
+
+.import-guide__summary-row .tf-mini-btn {
+    flex: none;
+    min-height: 28px;
+    padding: 5px 8px;
+    font-size: 9px;
+}
+
+.import-guide__copy.is-copied {
+    color: var(--tf-bg) !important;
+    background: var(--tf-accent);
+    border-color: var(--tf-accent);
+}
+
+.import-guide__prompt {
+    max-height: 260px;
+}
+
 .import-blank-btn {
     display: inline-flex;
     align-items: center;

@@ -5512,8 +5512,97 @@
             '  ]\n' +
             '}';
         wrap.appendChild(createEl('pre', null, example));
+
+        const aiPrompt = [
+            'You create template files for Template Filler. Return only valid JSON with no markdown fences or commentary.',
+            '',
+            'The file is one template object (or an array of them) in this shape:',
+            '{',
+            '  "name": "Template name",',
+            '  "text": "Message text using {{Label}} and {{Object.Column}} tokens",',
+            '  "sections": ["Section name"],',
+            '  "placeholders": [',
+            '    { "label": "Label", "type": "text", "section": "Section name" }',
+            '  ],',
+            '  "objects": [',
+            '    {',
+            '      "name": "Object name",',
+            '      "section": "Section name",',
+            '      "allowEmpty": false,',
+            '      "labelColumn": "Column name",',
+            '      "columns": [',
+            '        { "label": "Column name", "type": "text" },',
+            '        { "label": "Other column", "type": "text", "options": ["Option A", "Option B"] }',
+            '      ],',
+            '      "rows": [',
+            '        { "Column name": "Row label", "Other column": "Option A" }',
+            '      ]',
+            '    }',
+            '  ]',
+            '}',
+            '',
+            'Rules:',
+            '- Use {{Label}} in text for placeholders and {{Object.Column}} for object properties. Every token in text should match a defined placeholder, column, or object.',
+            '- Placeholder and column types are "text", "date", "time", or "datetime". "type" is required.',
+            '- For fixed choices on a text placeholder or column, add "options" with at least two labels.',
+            '- For date/time fields, optional "format" uses tokens such as YYYY, MMM, D, ddd, h:mm A, HH:mm, mm.',
+            '- "allowEmpty": true makes a placeholder or object optional.',
+            '- Placeholder, object, and column labels must be unique. Placeholder labels cannot contain { or }; object names and column labels cannot contain ".", {, or }.',
+            '- "sections" lists section names; placeholders and objects refer to them with "section". A referenced section is added automatically if omitted from "sections".',
+            '- Objects need at least one column and one row. "labelColumn" names the column used as each row\'s label (defaults to the first column). Row keys must match column labels, required cells must be filled, row labels must be non-empty and unique, and choice cells must use one of the column\'s options.',
+            '- Omit optional fields you do not need. Do not include ids or other metadata.',
+            '',
+            'Create this template: <describe the template you want here: purpose, message text, sections, fields, choices, date formats, and any reusable objects with example rows>.'
+        ].join('\n');
+
+        const aiDetails = createEl('details', 'import-guide');
+        const aiSummary = createEl('summary', 'import-guide__ai-summary');
+        const aiSummaryRow = createEl('span', 'import-guide__summary-row');
+        aiSummaryRow.appendChild(createEl('span', 'import-guide__summary-label', 'Prompt for AI'));
+        const promptButton = createEl('button', 'tf-mini-btn import-guide__copy', 'Copy prompt');
+        promptButton.type = 'button';
+        aiSummaryRow.appendChild(promptButton);
+        aiSummary.appendChild(aiSummaryRow);
+        aiDetails.appendChild(aiSummary);
+        const aiWrap = createEl('div', 'import-guide__body');
+        let promptResetTimer = 0;
+        promptButton.addEventListener('click', async function (event) {
+            event.preventDefault();
+            event.stopPropagation();
+            let copied = false;
+            try {
+                if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
+                    await navigator.clipboard.writeText(aiPrompt);
+                } else {
+                    legacyCopy(aiPrompt);
+                }
+                copied = true;
+            } catch (err) {
+                try { legacyCopy(aiPrompt); copied = true; } catch (err2) { copied = false; }
+            }
+            if (!copied) {
+                showToast('Couldn\u2019t copy the prompt. Select it and copy manually.', 'error');
+                return;
+            }
+            promptButton.textContent = 'Copied';
+            promptButton.classList.add('is-copied');
+            if (promptResetTimer) clearTimeout(promptResetTimer);
+            promptResetTimer = setTimeout(function () {
+                promptButton.textContent = 'Copy prompt';
+                promptButton.classList.remove('is-copied');
+                promptResetTimer = 0;
+            }, COPY_RESET_MS);
+        });
+        aiWrap.append(
+            createEl('p', null, 'Copy this into an AI chat, replace the final line with what you want, then upload the JSON it returns.'),
+            createEl('pre', 'import-guide__prompt', aiPrompt)
+        );
+        aiDetails.appendChild(aiWrap);
         details.appendChild(wrap);
-        return details;
+
+        const guides = createEl('div', 'import-guides');
+        guides.append(details, aiDetails);
+        return guides;
     }
 
     function buildImportFileBar() {
