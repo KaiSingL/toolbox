@@ -39,7 +39,7 @@ body.modal-open {
     position: relative;
     display: flex;
     width: 100%;
-    max-width: 1600px;
+    max-width: var(--page-max, 1600px);
     height: calc(100vh - 64px);
     height: calc(100dvh - 64px);
     margin: 0 auto;
@@ -107,7 +107,7 @@ body.modal-open {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 16px 14px 14px;
+    padding: 16px 14px 14px 24px;
     border-bottom: 1px solid var(--tf-line-soft);
 }
 
