@@ -88,7 +88,7 @@ async function startOperation() {
 ### HTML Structure
 - Use semantic HTML5 elements (header, main, footer, section, article)
 - Include proper meta tags (charset, viewport, og: tags for social sharing)
-- Link favicon relative to root: `<link rel="icon" type="image/png" sizes="32x32" href="../../assets/icons/icon.png">`
+- Load favicons with the shared script: `<script src="../../assets/js/favicons.js"></script>` (root page uses `assets/js/favicons.js`) instead of duplicating icon links.
 - Load brutalist.min.css: `<link rel="stylesheet" href="../../assets/css/brutalist.min.css">`
 - Keep scripts at end of body tag for performance
 - Use data attributes for JS hooks: `<div data-component="drop-zone">`
@@ -113,7 +113,7 @@ async function startOperation() {
 - Each tool in: `tools/tool-name/index.html` (with optional script.js/style.css)
 - Main hub: `index.html` at root
 - Shared styles: `assets/css/brutalist.min.css`
-- Assets: `assets/icons/icon.png` (favicon for all tools)
+- Assets: `assets/icons/` (favicons) and `assets/js/favicons.js` (shared favicon loader)
 - Copy existing tool structure when adding new tools
 
 ### State Management
