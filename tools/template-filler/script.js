@@ -18,6 +18,7 @@
     const PIN_H = 28;
     const PIN_GAP = 3;
     const COPY_RESET_MS = 1800;
+    const RAIL_PREF_KEY = 'template-filler:rail-collapsed';
 
     const ICONS = {
         plus: '<path d="M12 5v14M5 12h14"/>',
@@ -44,7 +45,8 @@
         clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
         calendarClock: '<path d="M21 7.5V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.5"/><path d="M16 2v4M8 2v4M3 10h5"/><path d="M17.5 17.5 16 16.3V14"/><circle cx="16" cy="16" r="6"/>',
         chevronLeft: '<path d="m15 18-6-6 6-6"/>',
-        chevronRight: '<path d="m9 18 6-6-6-6"/>'
+        chevronRight: '<path d="m9 18 6-6-6-6"/>',
+        table: '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><path d="M3 9h18M3 15h18M9 3v18"/>'
     };
 
     // ==================== DOM refs / state ====================
@@ -60,6 +62,7 @@
     let library = C.createEmptyLibrary();
     let viewMode = 'fill'; // 'fill' | 'edit'
     let railSearch = '';
+    let railCollapsed = loadRailPref();
     let fillValues = Object.create(null);
     let fillCollapsed = new Set();
     let editCollapsed = new Set();
@@ -78,6 +81,7 @@
     let pickerState = null;
     let importState = null;
     let importLoadSeq = 0;
+    let omState = null;
     let dragDropToken = null;
     let dragDropOffset = null;
     let dropCaretEl = null;
@@ -611,11 +615,60 @@
         els.railExport.disabled = !ready || library.templates.length === 0;
     }
 
+    function isDesktopRail() {
+        return window.innerWidth > 1024;
+    }
+
+    function loadRailPref() {
+        try {
+            return window.localStorage.getItem(RAIL_PREF_KEY) === '1';
+        } catch (err) {
+            return false;
+        }
+    }
+
+    function saveRailPref() {
+        try {
+            window.localStorage.setItem(RAIL_PREF_KEY, railCollapsed ? '1' : '0');
+        } catch (err) {
+            // Preference is best-effort only.
+        }
+    }
+
+    function syncRailUi() {
+        if (!els.app || !els.rail || !els.railToggle) return;
+        const desktop = isDesktopRail();
+        els.app.classList.toggle('rail-collapsed', desktop && railCollapsed);
+        if (desktop) {
+            els.app.classList.remove('rail-open');
+            els.railScrim.hidden = true;
+            els.rail.toggleAttribute('inert', railCollapsed);
+            els.railToggle.setAttribute('aria-expanded', String(!railCollapsed));
+            els.railToggle.setAttribute('aria-label', railCollapsed ? 'Expand template library' : 'Collapse template library');
+            els.railToggle.title = railCollapsed ? 'Expand template list' : 'Collapse template list';
+        } else {
+            els.rail.removeAttribute('inert');
+            els.railToggle.setAttribute('aria-expanded', String(els.app.classList.contains('rail-open')));
+            els.railToggle.setAttribute('aria-label', 'Open template list');
+            els.railToggle.title = 'Open template list';
+        }
+    }
+
+    function onRailToggleClick() {
+        if (isDesktopRail()) {
+            railCollapsed = !railCollapsed;
+            saveRailPref();
+            syncRailUi();
+            return;
+        }
+        openRail();
+    }
+
     function openRail() {
         if (!els.app) return;
         els.app.classList.add('rail-open');
         els.railScrim.hidden = false;
-        els.railToggle.setAttribute('aria-expanded', 'true');
+        syncRailUi();
         window.setTimeout(function () {
             if (els.railClose && els.app.classList.contains('rail-open')) els.railClose.focus({ preventScroll: true });
         }, 30);
@@ -625,7 +678,7 @@
         if (!els.app) return;
         els.app.classList.remove('rail-open');
         els.railScrim.hidden = true;
-        els.railToggle.setAttribute('aria-expanded', 'false');
+        syncRailUi();
     }
 
     // ==================== Template action menu ====================
@@ -1079,6 +1132,140 @@
         return field;
     }
 
+    function getSelectedRow(object, values) {
+        if (!object || !object.rows) return null;
+        const rowId = values ? values[object.id] : '';
+        if (!rowId) return null;
+        return object.rows.find(function (row) { return row.id === rowId; }) || null;
+    }
+
+    function computeMissing(template, layout, values) {
+        const missingFields = [];
+        const missingObjects = [];
+
+        layout.fields.forEach(function (field) {
+            if (field.kind === 'property') {
+                const object = (template.objects || []).find(function (o) { return o.id === field.objectId; });
+                const row = getSelectedRow(object, values);
+                if (!row) return; // An unselected object is reported once below.
+                const cell = row.cells && typeof row.cells[field.columnId] === 'string' ? row.cells[field.columnId] : '';
+                if (!field.allowEmpty && C.getFilledText(field, cell) === null) missingFields.push(field);
+            } else if (!field.allowEmpty && C.getFilledText(field, values[field.id] || '') === null) {
+                missingFields.push(field);
+            }
+        });
+
+        layout.groups.forEach(function (group) {
+            group.objects.forEach(function (item) {
+                if (!getSelectedRow(item.object, values) && !item.object.allowEmpty) missingObjects.push(item.object);
+            });
+        });
+
+        return { missingFields: missingFields, missingObjects: missingObjects };
+    }
+
+    function countGroupMissing(group, values) {
+        let count = 0;
+        group.fields.forEach(function (field) {
+            if (!field.allowEmpty && C.getFilledText(field, values[field.id] || '') === null) count += 1;
+        });
+        group.objects.forEach(function (item) {
+            const row = getSelectedRow(item.object, values);
+            if (row) {
+                item.columns.forEach(function (field) {
+                    const cell = row.cells && typeof row.cells[field.columnId] === 'string' ? row.cells[field.columnId] : '';
+                    if (!field.allowEmpty && C.getFilledText(field, cell) === null) count += 1;
+                });
+            } else if (!item.object.allowEmpty) {
+                count += 1;
+            }
+        });
+        return count;
+    }
+
+    function buildObjectField(template, item, layout, values) {
+        const object = item.object;
+        const columns = item.columns;
+        const block = createEl('div', 'tf-object-field');
+        block.dataset.objectId = object.id;
+        const firstFieldId = columns.length ? columns[0].id : '';
+        const selectedRow = getSelectedRow(object, values);
+        const selectedId = selectedRow ? selectedRow.id : '';
+
+        const head = createEl('div', 'tf-object-field__head');
+        head.appendChild(createEl('span', 'tf-object-field__title', object.name));
+        head.appendChild(createEl('span', 'tf-field__flag' + (object.allowEmpty ? '' : ' tf-field__flag--required'), object.allowEmpty ? 'Optional object' : 'Required object'));
+        block.appendChild(head);
+
+        const rowWrap = createEl('div', 'field-control-row');
+        if (!object.rows.length) {
+            rowWrap.appendChild(createEl('div', 'tf-object-empty', 'No options in this object yet.'));
+        } else if (object.rows.length <= 2) {
+            const seg = createEl('div', 'segmented tf-object-picker');
+            seg.setAttribute('role', 'radiogroup');
+            seg.setAttribute('aria-label', object.name + ' options');
+            object.rows.forEach(function (row) {
+                const optionLabel = createEl('label', 'segmented__opt');
+                const radio = createEl('input');
+                radio.type = 'radio';
+                radio.name = 'object-' + object.id;
+                radio.value = row.id;
+                radio.dataset.objectId = object.id;
+                radio.dataset.firstField = firstFieldId;
+                radio.checked = selectedId === row.id;
+                optionLabel.append(radio, createEl('span', null, C.getObjectRowLabel(object, row)));
+                seg.appendChild(optionLabel);
+            });
+            rowWrap.appendChild(seg);
+        } else {
+            const select = createEl('select', 'tf-select tf-object-picker');
+            select.dataset.objectId = object.id;
+            select.dataset.firstField = firstFieldId;
+            select.setAttribute('aria-label', object.name + ' options');
+            const placeholderOption = createEl('option', null, object.allowEmpty ? 'Select (optional)\u2026' : 'Select\u2026');
+            placeholderOption.value = '';
+            if (!object.allowEmpty) placeholderOption.disabled = true;
+            placeholderOption.selected = !selectedId;
+            select.appendChild(placeholderOption);
+            object.rows.forEach(function (row) {
+                const option = createEl('option', null, C.getObjectRowLabel(object, row));
+                option.value = row.id;
+                if (selectedId === row.id) option.selected = true;
+                select.appendChild(option);
+            });
+            rowWrap.appendChild(select);
+        }
+
+        if (object.rows.length && object.allowEmpty) {
+            const clear = createEl('button', 'tf-clear-btn tf-object-clear');
+            clear.type = 'button';
+            clear.dataset.action = 'clear-object';
+            clear.dataset.objectId = object.id;
+            clear.setAttribute('aria-label', 'Clear ' + object.name + ' selection');
+            clear.title = 'Clear ' + object.name + ' selection';
+            clear.innerHTML = svgMarkup('x', 12);
+            clear.appendChild(createEl('span', null, 'Clear'));
+            clear.hidden = !selectedId;
+            rowWrap.appendChild(clear);
+        }
+        block.appendChild(rowWrap);
+
+        const propsWrap = createEl('div', 'tf-object-props');
+        columns.forEach(function (field) {
+            const prop = createEl('div', 'tf-object-prop');
+            prop.dataset.fieldId = field.id;
+            prop.dataset.objectId = object.id;
+            const number = createEl('span', 'tf-field__num', String(layout.numbers.get(field.id) || ''));
+            number.setAttribute('aria-hidden', 'true');
+            const label = createEl('span', 'tf-object-prop__label', field.name);
+            const value = createEl('span', 'tf-object-prop__value is-empty', '\u2014');
+            prop.append(number, label, value);
+            propsWrap.appendChild(prop);
+        });
+        block.appendChild(propsWrap);
+        return block;
+    }
+
     function buildFillFormBody(template, fill, container) {
         if (!fill.fields.length) {
             const empty = createEl('div', 'form-empty');
@@ -1093,16 +1280,21 @@
 
         const values = getValues(template.id);
         const hasSections = fill.groups.some(function (g) { return g.sectionId !== null; });
-        let number = 0;
+
+        function fillGroupItems(parent, group) {
+            group.fields.forEach(function (field) {
+                parent.appendChild(buildField(field, fill.numbers.get(field.id), values[field.id] || ''));
+            });
+            group.objects.forEach(function (item) {
+                parent.appendChild(buildObjectField(template, item, fill, values));
+            });
+        }
 
         fill.groups.forEach(function (group) {
             if (group.sectionId === null) {
                 if (hasSections) container.appendChild(createEl('p', 'form-plain-label', 'Details'));
                 const wrap = createEl('div', 'ungrouped-fields');
-                group.placeholders.forEach(function (p) {
-                    number += 1;
-                    wrap.appendChild(buildField(p, number, values[p.id] || ''));
-                });
+                fillGroupItems(wrap, group);
                 container.appendChild(wrap);
                 return;
             }
@@ -1125,16 +1317,14 @@
             const missing = createEl('span', 'missing-badge');
             missing.dataset.missingBadge = '';
             missing.hidden = true;
-            const count = createEl('span', 'tf-section__count', String(group.placeholders.length));
+            const numberedCount = group.fields.length + group.objects.reduce(function (sum, item) { return sum + item.columns.length; }, 0);
+            const count = createEl('span', 'tf-section__count', String(numberedCount));
             head.append(chevron, name, missing, count);
 
             const body = createEl('div', 'tf-section__body');
             body.id = 'fill-section-' + group.sectionId;
             body.hidden = collapsed;
-            group.placeholders.forEach(function (p) {
-                number += 1;
-                body.appendChild(buildField(p, number, values[p.id] || ''));
-            });
+            fillGroupItems(body, group);
 
             section.append(head, body);
             container.appendChild(section);
@@ -1149,7 +1339,7 @@
         activeFieldId = null;
 
         const info = C.parseTemplate(template);
-        const fill = C.getFillFields(template, info.usedIds);
+        const fill = C.getFormLayout(template, info.usedIds);
         if (!fill.fields.length) mobilePane = 'preview';
         else if (mobilePane !== 'form' && mobilePane !== 'preview') mobilePane = 'form';
 
@@ -1214,7 +1404,6 @@
         mount.id = 'preview-mount';
         const notice = createEl('div', 'preview-notice');
         notice.id = 'preview-notice';
-        const pinHint = createEl('p', 'preview-notice__hint');
         previewBody.append(mount, notice);
         previewPane.append(previewHead, previewBody);
 
@@ -1237,6 +1426,31 @@
         refreshFillOutputs();
     }
 
+    function updateObjectValue(objectId, rowId) {
+        const template = getActiveTemplate();
+        if (!template || viewMode !== 'fill') return;
+        const values = getValues(template.id);
+        values[objectId] = typeof rowId === 'string' ? rowId : '';
+        refreshFillOutputs();
+    }
+
+    function clearObjectSelection(objectId) {
+        const template = getActiveTemplate();
+        if (!template) return;
+        const values = getValues(template.id);
+        values[objectId] = '';
+        const block = els.viewRoot.querySelector('.tf-object-field[data-object-id="' + cssEscape(objectId) + '"]');
+        if (block) {
+            block.querySelectorAll('input[type="radio"]').forEach(function (radio) { radio.checked = false; });
+            const select = block.querySelector('select');
+            if (select) select.value = '';
+            const clear = block.querySelector('.tf-object-clear');
+            if (clear) clear.hidden = true;
+        }
+        refreshFillOutputs();
+        focusObjectSelector(objectId);
+    }
+
     function refreshFillOutputs() {
         if (viewMode !== 'fill') return;
         renderPreview();
@@ -1249,16 +1463,28 @@
         const template = getActiveTemplate();
         if (!template) return;
         const info = C.parseTemplate(template);
-        const fill = C.getFillFields(template, info.usedIds);
+        const fill = C.getFormLayout(template, info.usedIds);
         const values = getValues(template.id);
 
-        const required = fill.fields.filter(function (p) { return !p.allowEmpty; });
-        const requiredFilled = required.filter(function (p) { return C.getFilledText(p, values[p.id] || '') !== null; }).length;
+        let required = 0;
+        let requiredFilled = 0;
+        fill.groups.forEach(function (group) {
+            group.fields.forEach(function (field) {
+                if (field.allowEmpty) return;
+                required += 1;
+                if (C.getFilledText(field, values[field.id] || '') !== null) requiredFilled += 1;
+            });
+            group.objects.forEach(function (item) {
+                if (item.object.allowEmpty) return;
+                required += 1;
+                if (getSelectedRow(item.object, values)) requiredFilled += 1;
+            });
+        });
 
         const progress = els.viewRoot.querySelector('#form-progress');
         if (progress) {
             if (!fill.fields.length) progress.textContent = '';
-            else if (required.length) progress.textContent = requiredFilled + ' of ' + required.length + ' required filled';
+            else if (required) progress.textContent = requiredFilled + ' of ' + required + ' required filled';
             else progress.textContent = fill.fields.length + ' optional field' + (fill.fields.length === 1 ? '' : 's');
         }
 
@@ -1266,9 +1492,7 @@
         sections.forEach(function (section) {
             const sectionId = section.dataset.sectionId;
             const group = fill.groups.find(function (g) { return g.sectionId === sectionId; });
-            const missingCount = group ? group.placeholders.filter(function (p) {
-                return !p.allowEmpty && C.getFilledText(p, values[p.id] || '') === null;
-            }).length : 0;
+            const missingCount = group ? countGroupMissing(group, values) : 0;
             const badge = section.querySelector('[data-missing-badge]');
             if (badge) {
                 badge.hidden = missingCount === 0;
@@ -1281,25 +1505,45 @@
         const template = getActiveTemplate();
         if (!template) return;
         const values = getValues(template.id);
-        const fields = els.viewRoot.querySelectorAll('.tf-field');
+        const catalog = C.getFieldCatalog(template);
 
-        fields.forEach(function (fieldEl) {
-            const placeholder = template.placeholders.find(function (p) { return p.id === fieldEl.dataset.fieldId; });
-            if (!placeholder) return;
-            const raw = values[placeholder.id] || '';
-            const formatted = C.getFilledText(placeholder, raw);
+        els.viewRoot.querySelectorAll('.tf-field').forEach(function (fieldEl) {
+            const field = catalog.byId.get(fieldEl.dataset.fieldId);
+            if (!field) return;
+            const formatted = C.getFilledText(field, values[field.id] || '');
 
             const clearBtn = fieldEl.querySelector('.tf-clear-btn');
             if (clearBtn) clearBtn.hidden = formatted === null;
 
-            if (placeholder.type !== 'text') {
+            if (field.type !== 'text') {
                 const trigger = fieldEl.querySelector('.tf-picker-trigger');
                 if (!trigger) return;
                 trigger.classList.toggle('has-value', formatted !== null);
                 const valueNode = trigger.querySelector('.tf-picker__value');
-                if (valueNode) valueNode.textContent = formatted !== null ? formatted : pickerPlaceholderLabel(placeholder.type);
-                trigger.setAttribute('aria-label', pickerTriggerAriaLabel(placeholder, formatted));
+                if (valueNode) valueNode.textContent = formatted !== null ? formatted : pickerPlaceholderLabel(field.type);
+                trigger.setAttribute('aria-label', pickerTriggerAriaLabel(field, formatted));
             }
+        });
+
+        els.viewRoot.querySelectorAll('.tf-object-prop').forEach(function (propEl) {
+            const field = catalog.byId.get(propEl.dataset.fieldId);
+            if (!field) return;
+            const object = (template.objects || []).find(function (o) { return o.id === field.objectId; });
+            const row = getSelectedRow(object, values);
+            const value = row && row.cells && typeof row.cells[field.columnId] === 'string' ? row.cells[field.columnId] : '';
+            const formatted = row ? C.getFilledText(field, value) : null;
+            const valueNode = propEl.querySelector('.tf-object-prop__value');
+            if (valueNode) {
+                valueNode.textContent = formatted !== null ? formatted : (row ? 'Empty' : '\u2014');
+                valueNode.classList.toggle('has-value', formatted !== null);
+                valueNode.classList.toggle('is-empty', formatted === null);
+            }
+        });
+
+        els.viewRoot.querySelectorAll('.tf-object-field').forEach(function (block) {
+            const object = (template.objects || []).find(function (o) { return o.id === block.dataset.objectId; });
+            const clear = block.querySelector('.tf-object-clear');
+            if (object && clear) clear.hidden = !getSelectedRow(object, values);
         });
     }
 
@@ -1309,17 +1553,16 @@
         clearCopyFeedback();
 
         const info = C.parseTemplate(template);
-        const fill = C.getFillFields(template, info.usedIds);
+        const fill = C.getFormLayout(template, info.usedIds);
         const values = getValues(template.id);
-        const missing = fill.fields.filter(function (p) {
-            return !p.allowEmpty && C.getFilledText(p, values[p.id] || '') === null;
-        });
+        const missing = computeMissing(template, fill, values);
+        const missingCount = missing.missingFields.length + missing.missingObjects.length;
         const text = C.buildMessage(template, values);
-        const disabled = missing.length > 0 || text.length === 0;
+        const disabled = missingCount > 0 || text.length === 0;
 
         if (els.copyBtn) {
             els.copyBtn.disabled = disabled;
-            els.copyBtn.title = missing.length ? 'Fill required placeholders first' : (text.length === 0 ? 'Nothing to copy yet' : 'Copy the finished message');
+            els.copyBtn.title = missingCount ? 'Fill required fields first' : (text.length === 0 ? 'Nothing to copy yet' : 'Copy the finished message');
         }
 
         const notice = els.viewRoot.querySelector('#preview-notice');
@@ -1327,16 +1570,25 @@
         notice.replaceChildren();
         notice.className = 'preview-notice';
 
-        if (missing.length > 0) {
+        if (missingCount > 0) {
             notice.classList.add('preview-notice--error');
-            notice.appendChild(createEl('strong', null, missing.length + ' required placeholder' + (missing.length === 1 ? '' : 's') + ' still empty'));
-            missing.forEach(function (p) {
+            notice.appendChild(createEl('strong', null, missingCount + ' required field' + (missingCount === 1 ? ' needs' : 's need') + ' a value'));
+            missing.missingFields.forEach(function (field) {
                 const btn = createEl('button', 'preview-notice__btn');
                 btn.type = 'button';
                 btn.dataset.action = 'jump-field';
-                btn.dataset.fieldId = p.id;
-                btn.textContent = fill.numbers.get(p.id) + '. ' + p.label;
-                btn.title = 'Go to ' + p.label;
+                btn.dataset.fieldId = field.id;
+                btn.textContent = fill.numbers.get(field.id) + '. ' + field.label;
+                btn.title = 'Go to ' + field.label;
+                notice.appendChild(btn);
+            });
+            missing.missingObjects.forEach(function (object) {
+                const btn = createEl('button', 'preview-notice__btn');
+                btn.type = 'button';
+                btn.dataset.action = 'jump-object';
+                btn.dataset.objectId = object.id;
+                btn.textContent = object.name + ' \u2014 choose an option';
+                btn.title = 'Go to ' + object.name;
                 notice.appendChild(btn);
             });
             notice.appendChild(createEl('span', 'preview-notice__hint', 'Fill to enable copy'));
@@ -1351,14 +1603,16 @@
 
         notice.classList.add('preview-notice--ready');
         notice.appendChild(document.createTextNode('Ready to copy.'));
-        const optionalEmpty = fill.fields.filter(function (p) { return p.allowEmpty && C.getFilledText(p, values[p.id] || '') === null; }).length;
+        const optionalEmpty = fill.fields.filter(function (field) {
+            if (!field.allowEmpty) return false;
+            return C.getFilledText(field, C.getRawFieldValue(template, field, values)) === null;
+        }).length;
         if (optionalEmpty > 0) {
             notice.appendChild(createEl('span', 'preview-notice__hint', optionalEmpty + ' optional placeholder' + (optionalEmpty === 1 ? '' : 's') + ' left out'));
         } else {
             notice.appendChild(createEl('span', 'preview-notice__hint', 'Plain text \u2014 pins aren\u2019t copied'));
         }
     }
-
     function observePreviewStage(stage) {
         if (previewResizeObserver) previewResizeObserver.disconnect();
         if ('ResizeObserver' in window) {
@@ -1389,7 +1643,8 @@
         }
 
         const info = C.parseTemplate(template);
-        const fill = C.getFillFields(template, info.usedIds);
+        const fill = C.getFormLayout(template, info.usedIds);
+        const catalog = C.getFieldCatalog(template);
         const values = getValues(template.id);
 
         const stage = createEl('div', 'preview-stage');
@@ -1408,9 +1663,6 @@
         const usePins = showPins && info.occurrences.length > 0;
         if (usePins) message.classList.add('preview-message--pins');
 
-        const byId = new Map();
-        template.placeholders.forEach(function (p) { byId.set(p.id, p); });
-
         const pinDescriptors = [];
         let occurrenceIndex = 0;
 
@@ -1420,38 +1672,38 @@
                 return;
             }
 
-            const placeholder = byId.get(segment.placeholderId);
-            if (!placeholder) return;
-            const raw = values[placeholder.id] || '';
-            const formatted = C.getFilledText(placeholder, raw);
-            const number = fill.numbers.get(placeholder.id) || '';
+            const field = catalog.byId.get(segment.placeholderId);
+            if (!field) return;
+            const raw = C.getRawFieldValue(template, field, values);
+            const formatted = C.getFilledText(field, raw);
+            const number = fill.numbers.get(field.id) || '';
 
             let kind;
             if (formatted !== null) kind = 'filled';
-            else if (placeholder.allowEmpty) kind = 'empty-optional';
+            else if (field.allowEmpty) kind = 'empty-optional';
             else kind = 'missing';
 
             const span = createEl('span', 'preview-token preview-token--' + kind);
-            span.dataset.phId = placeholder.id;
+            span.dataset.phId = field.id;
             span.dataset.occ = String(occurrenceIndex);
 
             if (kind === 'filled') {
                 span.textContent = formatted;
-                span.title = number + '. ' + placeholder.label;
+                span.title = number + '. ' + field.label;
             } else {
-                span.title = number + '. ' + placeholder.label + (kind === 'empty-optional' ? ' (optional, left empty)' : ' (required, empty)');
+                span.title = number + '. ' + field.label + (kind === 'empty-optional' ? ' (optional, left empty)' : ' (required, empty)');
                 span.setAttribute('role', 'img');
-                span.setAttribute('aria-label', placeholder.label + (kind === 'empty-optional' ? ', optional, empty' : ', required, empty'));
+                span.setAttribute('aria-label', field.label + (kind === 'empty-optional' ? ', optional, empty' : ', required, empty'));
             }
-            if (activeFieldId === placeholder.id) span.classList.add('is-active');
+            if (activeFieldId === field.id) span.classList.add('is-active');
             message.appendChild(span);
 
             if (usePins) {
                 let stateText;
-                if (kind === 'filled') stateText = placeholder.label + ': ' + formatted;
-                else if (kind === 'empty-optional') stateText = placeholder.label + ': empty, optional';
-                else stateText = placeholder.label + ': empty, required';
-                pinDescriptors.push({ phId: placeholder.id, occ: occurrenceIndex, num: number || '?', kind: kind, stateText: stateText });
+                if (kind === 'filled') stateText = field.label + ': ' + formatted;
+                else if (kind === 'empty-optional') stateText = field.label + ': empty, optional';
+                else stateText = field.label + ': empty, required';
+                pinDescriptors.push({ phId: field.id, occ: occurrenceIndex, num: number || '?', kind: kind, stateText: stateText });
             }
             occurrenceIndex += 1;
         });
@@ -1480,7 +1732,6 @@
         observePreviewStage(stage);
         scheduleLayoutPins();
     }
-
     function layoutPins() {
         const stage = els.viewRoot.querySelector('.preview-stage');
         if (!stage) return;
@@ -1554,13 +1805,28 @@
 
     function setActiveField(fieldId) {
         activeFieldId = fieldId || null;
+        const template = getActiveTemplate();
+        const catalog = template ? C.getFieldCatalog(template) : null;
+        const activeField = (catalog && activeFieldId) ? catalog.byId.get(activeFieldId) : null;
+        const activeObjectId = activeField && activeField.kind === 'property' ? activeField.objectId : null;
 
         els.viewRoot.querySelectorAll('.tf-field.is-active').forEach(function (el) {
             if (el.dataset.fieldId !== activeFieldId) el.classList.remove('is-active');
         });
+        els.viewRoot.querySelectorAll('.tf-object-field.is-active, .tf-object-prop.is-active').forEach(function (el) {
+            el.classList.remove('is-active');
+        });
+
         if (activeFieldId) {
-            const fieldEl = els.viewRoot.querySelector('.tf-field[data-field-id="' + cssEscape(activeFieldId) + '"]');
+            const safe = cssEscape(activeFieldId);
+            const fieldEl = els.viewRoot.querySelector('.tf-field[data-field-id="' + safe + '"]');
             if (fieldEl) fieldEl.classList.add('is-active');
+            if (activeObjectId) {
+                const objectEl = els.viewRoot.querySelector('.tf-object-field[data-object-id="' + cssEscape(activeObjectId) + '"]');
+                if (objectEl) objectEl.classList.add('is-active');
+            }
+            const propEl = els.viewRoot.querySelector('.tf-object-prop[data-field-id="' + safe + '"]');
+            if (propEl) propEl.classList.add('is-active');
         }
 
         els.viewRoot.querySelectorAll('.preview-token.is-active').forEach(function (el) { el.classList.remove('is-active'); });
@@ -1584,27 +1850,80 @@
         if (pane === 'preview') scheduleLayoutPins();
     }
 
-    function focusField(fieldId) {
+    function ensureFillSectionExpanded(template, sectionId) {
+        if (!sectionId) return;
+        const key = template.id + ':' + sectionId;
+        if (!fillCollapsed.has(key)) return;
+        fillCollapsed.delete(key);
+        const section = Array.from(els.viewRoot.querySelectorAll('.tf-section')).find(function (el) { return el.dataset.sectionId === sectionId; });
+        if (!section) return;
+        const head = section.querySelector('.tf-section__head');
+        const body = section.querySelector('.tf-section__body');
+        if (head) head.setAttribute('aria-expanded', 'true');
+        if (body) body.hidden = false;
+    }
+
+    function scrollFillElementIntoCenter(element) {
+        const behavior = reducedMotion() ? 'auto' : 'smooth';
+        if (window.innerWidth <= 820) {
+            // On mobile the page scrolls as one column.
+            element.scrollIntoView({ block: 'center', behavior: behavior });
+            return;
+        }
+        // Scroll only the form pane; scrollIntoView would also shift the page and hide the top bar.
+        const formPane = els.viewRoot.querySelector('.fill-form-pane');
+        if (!formPane) return;
+        const paneRect = formPane.getBoundingClientRect();
+        const elementRect = element.getBoundingClientRect();
+        const targetTop = formPane.scrollTop + (elementRect.top - paneRect.top) - (formPane.clientHeight - elementRect.height) / 2;
+        formPane.scrollTo({ top: Math.max(0, targetTop), behavior: behavior });
+    }
+
+    function getObjectPickerControl(block) {
+        const picker = block ? block.querySelector('.tf-object-picker') : null;
+        if (!picker) return null;
+        if (picker.tagName === 'SELECT') return picker;
+        return picker.querySelector('input[type="radio"]:checked') || picker.querySelector('input[type="radio"]');
+    }
+
+    function focusObjectSelector(objectId) {
         const template = getActiveTemplate();
         if (!template || viewMode !== 'fill') return;
-        const placeholder = template.placeholders.find(function (p) { return p.id === fieldId; });
-        if (!placeholder) return;
-
         const layout = els.viewRoot.querySelector('.fill-layout');
         if (layout && layout.dataset.mobilePane !== 'form') setMobilePane('form');
 
-        if (placeholder.sectionId) {
-            const key = template.id + ':' + placeholder.sectionId;
-            if (fillCollapsed.has(key)) {
-                fillCollapsed.delete(key);
-                const section = Array.from(els.viewRoot.querySelectorAll('.tf-section')).find(function (el) { return el.dataset.sectionId === placeholder.sectionId; });
-                if (section) {
-                    const head = section.querySelector('.tf-section__head');
-                    const body = section.querySelector('.tf-section__body');
-                    if (head) head.setAttribute('aria-expanded', 'true');
-                    if (body) body.hidden = false;
-                }
-            }
+        const block = els.viewRoot.querySelector('.tf-object-field[data-object-id="' + cssEscape(objectId) + '"]');
+        if (!block) return;
+        const control = getObjectPickerControl(block);
+        const firstFieldId = control && control.dataset.firstField ? control.dataset.firstField : null;
+        if (firstFieldId) setActiveField(firstFieldId);
+        requestAnimationFrame(function () {
+            if (control) control.focus({ preventScroll: true });
+            scrollFillElementIntoCenter(block);
+        });
+    }
+
+    function focusField(fieldId) {
+        const template = getActiveTemplate();
+        if (!template || viewMode !== 'fill') return;
+        const catalog = C.getFieldCatalog(template);
+        const field = catalog.byId.get(fieldId);
+        if (!field) return;
+
+        const layout = els.viewRoot.querySelector('.fill-layout');
+        if (layout && layout.dataset.mobilePane !== 'form') setMobilePane('form');
+        ensureFillSectionExpanded(template, field.sectionId);
+
+        if (field.kind === 'property') {
+            setActiveField(fieldId);
+            const block = els.viewRoot.querySelector('.tf-object-field[data-object-id="' + cssEscape(field.objectId) + '"]');
+            if (!block) return;
+            const control = getObjectPickerControl(block);
+            requestAnimationFrame(function () {
+                if (control) control.focus({ preventScroll: true });
+                scrollFillElementIntoCenter(block);
+            });
+            return;
         }
 
         setActiveField(fieldId);
@@ -1613,22 +1932,9 @@
         const control = fieldEl.querySelector('.tf-picker-trigger, .segmented input, select, input, textarea');
         requestAnimationFrame(function () {
             if (control) control.focus({ preventScroll: true });
-            const behavior = reducedMotion() ? 'auto' : 'smooth';
-            if (window.innerWidth <= 820) {
-                // On mobile the page scrolls as one column.
-                fieldEl.scrollIntoView({ block: 'center', behavior: behavior });
-                return;
-            }
-            // Scroll only the form pane; scrollIntoView would also shift the page and hide the top bar.
-            const formPane = els.viewRoot.querySelector('.fill-form-pane');
-            if (!formPane) return;
-            const paneRect = formPane.getBoundingClientRect();
-            const fieldRect = fieldEl.getBoundingClientRect();
-            const targetTop = formPane.scrollTop + (fieldRect.top - paneRect.top) - (formPane.clientHeight - fieldRect.height) / 2;
-            formPane.scrollTo({ top: Math.max(0, targetTop), behavior: behavior });
+            scrollFillElementIntoCenter(fieldEl);
         });
     }
-
     function clearField(fieldId) {
         const template = getActiveTemplate();
         if (!template) return;
@@ -1666,13 +1972,12 @@
         const template = getActiveTemplate();
         if (!template || viewMode !== 'fill') return;
         const info = C.parseTemplate(template);
-        const fill = C.getFillFields(template, info.usedIds);
+        const fill = C.getFormLayout(template, info.usedIds);
         const values = getValues(template.id);
-        const missing = fill.fields.filter(function (p) {
-            return !p.allowEmpty && C.getFilledText(p, values[p.id] || '') === null;
-        });
+        const missing = computeMissing(template, fill, values);
+        const missingCount = missing.missingFields.length + missing.missingObjects.length;
         const text = C.buildMessage(template, values);
-        if (missing.length || !text.length) {
+        if (missingCount || !text.length) {
             updateCopyUI();
             return;
         }
@@ -1743,7 +2048,7 @@
         }
 
         if (!unknownRow) return;
-        const unknown = C.findUnknownTokens(template.text, template.placeholders);
+        const unknown = C.findUnknownTokens(template.text, template.placeholders, template.objects);
         unknownRow.replaceChildren();
         unknownRow.hidden = unknown.length === 0;
         if (!unknown.length) return;
@@ -1766,6 +2071,7 @@
         btn.dataset.action = cfg.action;
         if (cfg.sectionId) btn.dataset.sectionId = cfg.sectionId;
         if (cfg.phId) btn.dataset.phId = cfg.phId;
+        if (cfg.objectId) btn.dataset.objectId = cfg.objectId;
         btn.setAttribute('aria-label', label);
         btn.title = label;
         btn.innerHTML = svgMarkup(iconName, 14);
@@ -1773,36 +2079,42 @@
         return btn;
     }
 
-    function buildPhItem(template, placeholder, info) {
-        const usedCount = info.counts.get(placeholder.id) || 0;
+    function buildPhItem(template, field, info) {
+        const usedCount = info.counts.get(field.id) || 0;
         const unused = usedCount === 0;
-        const item = createEl('div', 'ph-item' + (unused ? ' is-unused' : ''));
-        item.dataset.phId = placeholder.id;
+        const isProperty = field.kind === 'property';
+        const token = C.getFieldToken(field);
+        const item = createEl('div', 'ph-item' + (unused ? ' is-unused' : '') + (isProperty ? ' ph-item--property' : ''));
+        item.dataset.phId = field.id;
 
         const row = createEl('div', 'ph-row');
         const badge = createEl('button', 'ph-badge');
         badge.type = 'button';
         badge.draggable = true;
         badge.dataset.action = 'insert-placeholder';
-        badge.dataset.phId = placeholder.id;
-        badge.title = 'Drag into the message, or click to insert {{' + placeholder.label + '}} at the cursor';
-        badge.setAttribute('aria-label', 'Insert placeholder ' + placeholder.label + '. Drag into the message, or press to insert at the cursor.');
+        badge.dataset.phId = field.id;
+        badge.dataset.fieldId = field.id;
+        badge.dataset.token = token;
+        badge.title = 'Drag into the message, or click to insert ' + token + ' at the cursor';
+        badge.setAttribute('aria-label', 'Insert ' + token + '. Drag into the message, or press to insert at the cursor.');
         const grip = createEl('span', 'ph-badge__grip');
         grip.innerHTML = svgMarkup('grip', 14);
-        const labelSpan = createEl('span', 'ph-badge__label', '{{' + placeholder.label + '}}');
+        const labelSpan = createEl('span', 'ph-badge__label', token);
         badge.append(grip, labelSpan);
 
-        const editBtn = makeOutlineIconButton('edit', 'Edit placeholder ' + placeholder.label, { action: 'edit-placeholder', phId: placeholder.id });
+        const editBtn = isProperty
+            ? makeOutlineIconButton('edit', 'Edit object ' + field.objectName, { action: 'edit-object', objectId: field.objectId })
+            : makeOutlineIconButton('edit', 'Edit placeholder ' + field.name, { action: 'edit-placeholder', phId: field.id });
         row.append(badge, editBtn);
 
         const sub = createEl('div', 'ph-sub');
-        let typeText = C.TYPE_LABELS[placeholder.type] || 'Text';
-        if (placeholder.type === 'text') {
-            typeText = placeholder.textMode === 'choices' ? 'Text \u00b7 ' + placeholder.options.length + ' choices' : 'Text \u00b7 free entry';
+        let typeText = C.TYPE_LABELS[field.type] || 'Text';
+        if (field.type === 'text') {
+            typeText = field.textMode === 'choices' ? 'Text \u00b7 ' + field.options.length + ' choices' : 'Text \u00b7 free entry';
         }
         sub.appendChild(createEl('span', null, typeText));
         sub.appendChild(createEl('span', 'ph-sub__dot', '\u00b7'));
-        sub.appendChild(createEl('span', null, placeholder.allowEmpty ? 'Optional' : 'Required'));
+        sub.appendChild(createEl('span', null, field.allowEmpty ? 'Optional' : 'Required'));
         if (unused) {
             sub.appendChild(createEl('span', 'ph-unused-tag', 'Not in text'));
         } else {
@@ -1814,6 +2126,28 @@
         return item;
     }
 
+    function buildObjectCard(template, objectItem, info) {
+        const object = objectItem.object;
+        const card = createEl('div', 'outline-object');
+        card.dataset.objectId = object.id;
+
+        const head = createEl('div', 'outline-object__head');
+        const icon = createEl('span', 'outline-object__icon');
+        icon.innerHTML = svgMarkup('table', 14);
+        const name = createEl('span', 'outline-object__name', object.name);
+        const meta = createEl('span', 'outline-object__meta', object.columns.length + ' column' + (object.columns.length === 1 ? '' : 's') + ' \u00b7 ' + object.rows.length + ' option' + (object.rows.length === 1 ? '' : 's'));
+        const editBtn = makeOutlineIconButton('edit', 'Edit object ' + object.name, { action: 'edit-object', objectId: object.id });
+        head.append(icon, name, meta, editBtn);
+        card.appendChild(head);
+
+        const props = createEl('div', 'outline-object__props');
+        objectItem.columns.forEach(function (field) {
+            props.appendChild(buildPhItem(template, field, info));
+        });
+        card.appendChild(props);
+        return card;
+    }
+
     function renderOutline() {
         const template = getActiveTemplate();
         const body = els.viewRoot.querySelector('#outline-body');
@@ -1821,31 +2155,45 @@
         if (!template || viewMode !== 'edit' || !body) return;
 
         const info = C.parseTemplate(template);
-        const total = template.placeholders.length;
-        const unused = template.placeholders.filter(function (p) { return !info.usedIds.has(p.id); }).length;
+        const catalog = C.getFieldCatalog(template);
+        const objects = Array.isArray(template.objects) ? template.objects : [];
+        const totalFields = catalog.fields.length;
+        const unused = catalog.fields.filter(function (field) { return !info.usedIds.has(field.id); }).length;
         if (summary) {
-            summary.textContent = total
-                ? total + ' placeholder' + (total === 1 ? '' : 's') + ' \u00b7 ' + info.usedIds.size + ' in message' + (unused ? ' \u00b7 ' + unused + ' unused' : '')
-                : 'No placeholders yet';
+            if (totalFields || objects.length) {
+                let summaryText = totalFields + ' placeholder' + (totalFields === 1 ? '' : 's');
+                if (objects.length) summaryText += ' \u00b7 ' + objects.length + ' object' + (objects.length === 1 ? '' : 's');
+                summaryText += ' \u00b7 ' + info.usedIds.size + ' in message' + (unused ? ' \u00b7 ' + unused + ' unused' : '');
+                summary.textContent = summaryText;
+            } else {
+                summary.textContent = 'No placeholders yet';
+            }
         }
 
         body.replaceChildren();
 
-        if (!total && !template.sections.length) {
+        if (!totalFields && !objects.length && !template.sections.length) {
             const empty = createEl('div', 'outline-empty');
-            empty.appendChild(createEl('span', null, 'No placeholders yet. Add one, then drag its badge into your message or click it to insert at the cursor.'));
+            empty.appendChild(createEl('span', null, 'No placeholders or objects yet. Add one, then drag its badge into your message or click it to insert at the cursor.'));
+            const emptyActions = createEl('div', 'outline-empty__actions');
             const addBtn = createEl('button', 'tf-mini-btn tf-mini-btn--accent');
             addBtn.type = 'button';
             addBtn.dataset.action = 'add-placeholder';
             addBtn.innerHTML = svgMarkup('plus', 14);
             addBtn.appendChild(createEl('span', null, 'Add placeholder'));
-            empty.appendChild(addBtn);
+            const addObjectBtn = createEl('button', 'tf-mini-btn');
+            addObjectBtn.type = 'button';
+            addObjectBtn.dataset.action = 'add-object';
+            addObjectBtn.innerHTML = svgMarkup('plus', 14);
+            addObjectBtn.appendChild(createEl('span', null, 'Add object'));
+            emptyActions.append(addBtn, addObjectBtn);
+            empty.appendChild(emptyActions);
             body.appendChild(empty);
             return;
         }
 
-        const groups = C.getOrderedPlaceholders(template, null);
-        groups.forEach(function (group) {
+        const layout = C.getFormLayout(template, null);
+        layout.groups.forEach(function (group) {
             const isUngrouped = group.sectionId === null;
             const key = isUngrouped ? 'ungrouped' : group.sectionId;
             const sectionIndex = isUngrouped ? -1 : template.sections.findIndex(function (s) { return s.id === group.sectionId; });
@@ -1865,7 +2213,7 @@
             const chevron = createEl('span', 'tf-chevron');
             chevron.innerHTML = svgMarkup('chevron', 14);
             const name = createEl('span', 'outline-section-name', group.name || (isUngrouped ? 'Ungrouped' : 'Section'));
-            const count = createEl('span', 'outline-count', String(group.placeholders.length));
+            const count = createEl('span', 'outline-count', String(group.fields.length + group.objects.length));
             toggle.append(chevron, name, count);
             head.appendChild(toggle);
 
@@ -1885,18 +2233,20 @@
             const groupBody = createEl('div', 'outline-group__body');
             groupBody.id = 'outline-group-' + key;
             groupBody.hidden = collapsed;
-            if (!group.placeholders.length) {
-                groupBody.appendChild(createEl('p', 'outline-group__empty', 'No placeholders in this section yet.'));
+            if (!group.fields.length && !group.objects.length) {
+                groupBody.appendChild(createEl('p', 'outline-group__empty', 'No placeholders or objects in this section yet.'));
             } else {
-                group.placeholders.forEach(function (placeholder) {
-                    groupBody.appendChild(buildPhItem(template, placeholder, info));
+                group.fields.forEach(function (field) {
+                    groupBody.appendChild(buildPhItem(template, field, info));
+                });
+                group.objects.forEach(function (objectItem) {
+                    groupBody.appendChild(buildObjectCard(template, objectItem, info));
                 });
             }
             groupEl.appendChild(groupBody);
             body.appendChild(groupEl);
         });
     }
-
     function renderEditView(template) {
         closeMenu(false);
         closeTokenSuggestions();
@@ -1962,7 +2312,13 @@
         addPhBtn.title = 'Add a placeholder';
         addPhBtn.innerHTML = svgMarkup('plus', 13);
         addPhBtn.appendChild(createEl('span', null, 'Placeholder'));
-        headActions.append(addSectionBtn, addPhBtn);
+        const addObjectBtn = createEl('button', 'tf-mini-btn');
+        addObjectBtn.type = 'button';
+        addObjectBtn.dataset.action = 'add-object';
+        addObjectBtn.title = 'Add an object with rows of reusable values';
+        addObjectBtn.innerHTML = svgMarkup('plus', 13);
+        addObjectBtn.appendChild(createEl('span', null, 'Object'));
+        headActions.append(addSectionBtn, addPhBtn, addObjectBtn);
         headTop.appendChild(titleWrap);
         outlineHead.append(headTop, headActions);
 
@@ -2021,15 +2377,14 @@
         return { start: start, end: end };
     }
 
-    function insertPlaceholderToken(placeholder, range) {
+    function insertTokenText(token, range) {
         const editor = getEditor();
         const template = getActiveTemplate();
-        if (!editor || !template || !placeholder) return null;
+        if (!editor || !template || !token) return null;
         const r = range || getInsertRange();
         const length = editor.value.length;
         const start = Math.max(0, Math.min(r.start, length));
         const end = Math.max(start, Math.min(r.end, length));
-        const token = '{{' + placeholder.label + '}}';
 
         editor.focus({ preventScroll: true });
         editor.setRangeText(token, start, end, 'end');
@@ -2040,6 +2395,846 @@
         return caret;
     }
 
+    function insertPlaceholderToken(placeholder, range) {
+        return insertTokenText('{{' + placeholder.label + '}}', range);
+    }
+    // ==================== Object editor ====================
+
+    function cloneObjectData(object) {
+        return {
+            id: object.id,
+            name: object.name,
+            sectionId: object.sectionId || null,
+            allowEmpty: object.allowEmpty === true,
+            labelColumnId: object.labelColumnId || null,
+            columns: (object.columns || []).map(function (c) {
+                return { id: c.id, label: c.label, type: c.type, format: c.format || '', textMode: c.textMode === 'choices' ? 'choices' : 'free', options: (c.options || []).slice(), allowEmpty: c.allowEmpty === true };
+            }),
+            rows: (object.rows || []).map(function (r) {
+                const cells = {};
+                (object.columns || []).forEach(function (c) { cells[c.id] = (r.cells && typeof r.cells[c.id] === 'string') ? r.cells[c.id] : ''; });
+                return { id: r.id, cells: cells };
+            })
+        };
+    }
+
+    function objectColumnSummary(column) {
+        if (column.type === 'text') return column.textMode === 'choices' ? 'Text \u00b7 ' + column.options.length + ' choices' : 'Text';
+        return C.TYPE_LABELS[column.type] + (column.format ? ' \u00b7 ' + column.format : '');
+    }
+
+    function makeObjectErrorBox(id) {
+        const box = createEl('div', 'object-error-box');
+        box.id = id;
+        box.setAttribute('role', 'alert');
+        box.hidden = true;
+        return box;
+    }
+
+    function showObjectErrors(box, issues) {
+        if (!box) return;
+        box.replaceChildren();
+        const list = createEl('ul', 'object-error-list');
+        issues.forEach(function (issue) { list.appendChild(createEl('li', null, issue)); });
+        box.appendChild(list);
+        box.hidden = false;
+    }
+
+    function hideObjectErrorBox(id) {
+        const box = document.getElementById(id);
+        if (box) { box.hidden = true; box.replaceChildren(); }
+    }
+
+    function closeObjectModal() {
+        closePicker(false);
+        omState = null;
+        closeModal();
+    }
+
+    function openObjectModal(options) {
+        const opts = options || {};
+        const template = getActiveTemplate();
+        if (!template || viewMode !== 'edit') return;
+        closeMenu(false);
+        closeTokenSuggestions();
+        closePicker(false);
+        clearDragState();
+
+        const editing = opts.mode === 'edit' ? (template.objects || []).find(function (o) { return o.id === opts.id; }) : null;
+        if (opts.mode === 'edit' && !editing) return;
+
+        omState = {
+            mode: editing ? 'edit' : 'add',
+            editingId: editing ? editing.id : null,
+            original: editing ? cloneObjectData(editing) : null,
+            draft: editing ? cloneObjectData(editing) : { id: C.genId('o'), name: '', sectionId: null, allowEmpty: false, labelColumnId: null, columns: [], rows: [] },
+            step: 'table',
+            colDraft: null,
+            colEditingId: null
+        };
+
+        renderObjectModal();
+        openModal(els.objectModal, {
+            initialFocus: els.omBody.querySelector('.object-name-input') || els.omClose,
+            onRequestClose: closeObjectModal
+        });
+        if (window.innerWidth > 820 && omState) {
+            if (omState.draft.columns.length) {
+                startColumnEditor(omState.draft.columns[0].id);
+            } else {
+                // A new object opens straight into the Add column panel while keeping focus on the name.
+                startColumnEditor(null, { focus: false });
+                const nameInput = els.omBody.querySelector('.object-name-input');
+                if (nameInput) nameInput.focus({ preventScroll: true });
+            }
+        }
+    }
+
+    function renderObjectModal() {
+        if (!omState) return;
+        if (omState.step === 'column') {
+            renderObjectColumnStep();
+            return;
+        }
+        renderObjectTableStep();
+    }
+
+    function renderObjectTableStep() {
+        const template = getActiveTemplate();
+        if (!template || !omState) return;
+        const draft = omState.draft;
+        closePicker(false);
+        omState.desktopSplit = false;
+        clearColumnSplitClasses();
+        els.omEyebrow.textContent = omState.mode === 'edit' ? 'Edit object' : 'New object';
+        els.omTitle.textContent = omState.mode === 'edit' ? 'Edit object' : 'Add object';
+        els.omBody.replaceChildren();
+        els.omFoot.replaceChildren();
+
+        const settings = createEl('div', 'object-settings');
+
+        const nameGroup = createEl('div', 'object-setting');
+        const nameLabel = createEl('label', 'label-brutal', 'Object name');
+        nameLabel.htmlFor = 'om-name';
+        const nameInput = createEl('input', 'input-brutal object-name-input');
+        nameInput.type = 'text'; nameInput.id = 'om-name'; nameInput.maxLength = 40; nameInput.autocomplete = 'off'; nameInput.spellcheck = false;
+        nameInput.placeholder = 'e.g. Person'; nameInput.value = draft.name;
+        nameInput.addEventListener('input', function () { draft.name = nameInput.value; hideObjectErrorBox('object-form-error'); });
+        nameGroup.append(nameLabel, nameInput);
+
+        const sectionGroup = createEl('div', 'object-setting');
+        const sectionLabel = createEl('label', 'label-brutal', 'Section');
+        sectionLabel.htmlFor = 'om-section';
+        const sectionSelect = createEl('select', 'select-brutal tf-select');
+        sectionSelect.id = 'om-section';
+        const noSection = createEl('option', null, template.sections.length ? 'Ungrouped' : 'No sections yet'); noSection.value = '';
+        sectionSelect.appendChild(noSection);
+        template.sections.forEach(function (s) { const o = createEl('option', null, s.name); o.value = s.id; sectionSelect.appendChild(o); });
+        sectionSelect.value = (draft.sectionId && template.sections.some(function (s) { return s.id === draft.sectionId; })) ? draft.sectionId : '';
+        sectionSelect.addEventListener('change', function () { draft.sectionId = sectionSelect.value || null; });
+        sectionGroup.append(sectionLabel, sectionSelect);
+
+        const labelGroup = createEl('div', 'object-setting');
+        const labelColLabel = createEl('label', 'label-brutal', 'Row label column');
+        labelColLabel.htmlFor = 'om-label-col';
+        const labelSelect = createEl('select', 'select-brutal tf-select');
+        labelSelect.id = 'om-label-col';
+        labelSelect.disabled = !draft.columns.length;
+        draft.columns.forEach(function (c) { const o = createEl('option', null, c.label); o.value = c.id; labelSelect.appendChild(o); });
+        if (!draft.columns.length) { const o = createEl('option', null, 'No columns yet'); o.value = ''; labelSelect.appendChild(o); }
+        labelSelect.value = (draft.labelColumnId && draft.columns.some(function (c) { return c.id === draft.labelColumnId; })) ? draft.labelColumnId : (draft.columns[0] ? draft.columns[0].id : '');
+        labelSelect.addEventListener('change', function () {
+            draft.labelColumnId = labelSelect.value || null;
+            renderObjectTableStep();
+            const again = document.getElementById('om-label-col'); if (again) again.focus({ preventScroll: true });
+        });
+        labelGroup.append(labelColLabel, labelSelect);
+
+        const allowGroup = createEl('div', 'object-setting object-setting--check');
+        const allowLabel = createEl('label', 'tf-check');
+        const allowInput = createEl('input'); allowInput.type = 'checkbox'; allowInput.checked = draft.allowEmpty;
+        allowInput.addEventListener('change', function () { draft.allowEmpty = allowInput.checked; });
+        const allowBox = createEl('span', 'tf-check__box'); allowBox.setAttribute('aria-hidden', 'true');
+        const allowText = createEl('span', 'tf-check__text'); allowText.append(createEl('strong', null, 'Allow empty'), createEl('small', null, 'Object can be left unselected.'));
+        allowLabel.append(allowInput, allowBox, allowText);
+        allowGroup.appendChild(allowLabel);
+
+        settings.append(nameGroup, labelGroup, sectionGroup, allowGroup);
+        els.omBody.appendChild(settings);
+
+        const errorBox = makeObjectErrorBox('object-form-error');
+        els.omBody.appendChild(errorBox);
+
+        const tableSection = createEl('div', 'object-table-section');
+        if (!draft.columns.length) {
+            const empty = createEl('div', 'object-table-empty');
+            empty.append(createEl('span', null, 'No columns yet. Add a column to define the first property placeholder.'));
+            const addColumnBtn = createEl('button', 'tf-mini-btn tf-mini-btn--accent');
+            addColumnBtn.type = 'button'; addColumnBtn.innerHTML = svgMarkup('plus', 13); addColumnBtn.appendChild(createEl('span', null, 'Add column'));
+            addColumnBtn.addEventListener('click', function () { startColumnEditor(null); });
+            empty.appendChild(addColumnBtn);
+            tableSection.appendChild(empty);
+        } else {
+            const wrap = createEl('div', 'object-table-wrap');
+            const table = createEl('table', 'object-table');
+
+            const thead = createEl('thead');
+            const headRow = createEl('tr');
+            draft.columns.forEach(function (column) {
+                const selected = !!omState.colDraft && omState.colEditingId === column.id;
+                const th = createEl('th', selected ? 'is-selected' : '');
+                const inner = createEl('div', 'object-th');
+                const selectBtn = createEl('button', 'object-th__select');
+                selectBtn.type = 'button';
+                selectBtn.title = 'Select column ' + column.label;
+                selectBtn.setAttribute('aria-pressed', String(selected));
+                const title = createEl('span', 'object-th__title');
+                title.appendChild(createEl('span', 'object-th__label', column.label));
+                if (column.id === draft.labelColumnId || (!draft.labelColumnId && column === draft.columns[0])) title.appendChild(createEl('span', 'object-th__tag', 'Label'));
+                const meta = createEl('span', 'object-th__meta', objectColumnSummary(column));
+                const editIcon = createEl('span', 'object-th__editicon');
+                editIcon.innerHTML = svgMarkup('edit', 13);
+                selectBtn.append(title, meta, editIcon);
+                selectBtn.addEventListener('click', function () { startColumnEditor(column.id); });
+                inner.appendChild(selectBtn);
+                th.appendChild(inner);
+                headRow.appendChild(th);
+            });
+            const addTh = createEl('th');
+            addTh.className = 'object-th--add';
+            const addColumnBtn = createEl('button', 'tf-mini-btn');
+            addColumnBtn.type = 'button'; addColumnBtn.innerHTML = svgMarkup('plus', 13); addColumnBtn.appendChild(createEl('span', null, 'Add column'));
+            addColumnBtn.addEventListener('click', function () { startColumnEditor(null); });
+            addTh.appendChild(addColumnBtn);
+            headRow.appendChild(addTh);
+            const actionTh = createEl('th'); actionTh.className = 'object-th--actions'; actionTh.setAttribute('aria-hidden', 'true');
+            headRow.appendChild(actionTh);
+            thead.appendChild(headRow); table.appendChild(thead);
+
+            const tbody = createEl('tbody');
+            draft.rows.forEach(function (row, rowIndex) {
+                const tr = createEl('tr');
+                draft.columns.forEach(function (column) {
+                    const td = createEl('td'); td.dataset.colId = column.id;
+                    if (omState.colDraft && omState.colEditingId === column.id) td.classList.add('is-selected-col');
+                    td.appendChild(buildObjectCell(row, column));
+                    tr.appendChild(td);
+                });
+                const actionTd = createEl('td'); actionTd.className = 'object-td--actions';
+                const delBtn = createEl('button', 'tf-iconbtn tf-iconbtn--xs');
+                delBtn.type = 'button'; delBtn.innerHTML = svgMarkup('trash', 13); delBtn.title = 'Delete row ' + (rowIndex + 1); delBtn.setAttribute('aria-label', 'Delete row ' + (rowIndex + 1));
+                delBtn.addEventListener('click', function () { draft.rows.splice(rowIndex, 1); renderObjectTableStep(); });
+                actionTd.appendChild(delBtn);
+                tr.appendChild(actionTd);
+                tbody.appendChild(tr);
+            });
+            table.appendChild(tbody);
+            wrap.appendChild(table);
+            tableSection.appendChild(wrap);
+
+            const rowActions = createEl('div', 'object-row-actions');
+            const addRowBtn = createEl('button', 'tf-mini-btn');
+            addRowBtn.type = 'button'; addRowBtn.innerHTML = svgMarkup('plus', 13); addRowBtn.appendChild(createEl('span', null, 'Add row'));
+            addRowBtn.addEventListener('click', function () {
+                closePicker(false);
+                const row = { id: C.genId('r'), cells: {} };
+                draft.columns.forEach(function (c) { row.cells[c.id] = ''; });
+                draft.rows.push(row);
+                renderObjectTableStep();
+                const rows = els.omBody.querySelectorAll('.object-table tbody tr');
+                const last = rows[rows.length - 1];
+                const firstInput = last && last.querySelector('input, select, .tf-picker-trigger');
+                if (firstInput) firstInput.focus({ preventScroll: true });
+            });
+            rowActions.appendChild(addRowBtn);
+            tableSection.appendChild(rowActions);
+        }
+        els.omBody.appendChild(tableSection);
+
+        if (omState.mode === 'edit') {
+            const deleteBtn = createEl('button', 'tf-btn--danger-ghost');
+            deleteBtn.type = 'button';
+            deleteBtn.innerHTML = svgMarkup('trash', 14) + '<span>Delete object</span>';
+            deleteBtn.addEventListener('click', function () { requestDeleteObject(); });
+            els.omFoot.appendChild(deleteBtn);
+        }
+        const footRight = createEl('div', 'tf-modal__foot-right');
+        const cancelBtn = createEl('button', 'btn-secondary tf-btn tf-btn--sm', 'Cancel'); cancelBtn.type = 'button';
+        cancelBtn.addEventListener('click', closeObjectModal);
+        const doneBtn = createEl('button', 'btn-primary tf-btn tf-btn--sm', 'Done'); doneBtn.type = 'button';
+        doneBtn.addEventListener('click', saveObjectModal);
+        footRight.append(cancelBtn, doneBtn);
+        els.omFoot.appendChild(footRight);
+
+        if (window.innerWidth > 820) attachDesktopColumnPanel();
+    }
+
+    function attachDesktopColumnPanel() {
+        if (!omState) return;
+        const body = els.omBody;
+        const panelEl = els.objectModal.querySelector('.tf-modal__panel');
+        body.classList.add('object-body--split');
+        if (panelEl) panelEl.classList.add('object-panel--split');
+
+        const main = createEl('div', 'object-column-main');
+        while (body.firstChild) main.appendChild(body.firstChild);
+
+        const panel = createEl('aside', 'object-column-panel');
+        panel.setAttribute('aria-label', 'Column settings');
+
+        // The panel is always a column form: with no selected column it defaults to Add column.
+        if (!omState.colDraft) {
+            omState.colDraft = createEmptyColumnDraft();
+            omState.colEditingId = null;
+        }
+        const panelHead = createEl('div', 'object-column-panel__head');
+        panelHead.append(createEl('p', 'tf-eyebrow', 'Column settings'), createEl('h3', null, omState.colEditingId ? 'Edit column' : 'Add column'));
+        panel.appendChild(panelHead);
+        renderObjectColumnPanelBody(panel);
+        panel.appendChild(buildColumnPanelActions());
+
+        body.append(main, panel);
+    }
+
+    function createEmptyColumnDraft() {
+        return { id: C.genId('c'), label: '', type: 'text', format: C.DEFAULT_FORMATS.date, textMode: 'free', options: ['Yes', 'No'], allowEmpty: false };
+    }
+
+    function buildColumnPanelActions() {
+        const actions = createEl('div', 'object-column-panel__actions');
+        if (omState.colEditingId) {
+            const removeBtn = createEl('button', 'tf-btn--danger-ghost');
+            removeBtn.type = 'button';
+            removeBtn.innerHTML = svgMarkup('trash', 13) + '<span>Remove</span>';
+            removeBtn.title = 'Remove this column';
+            removeBtn.addEventListener('click', function () {
+                const draft = omState.draft;
+                const id = omState.colEditingId;
+                draft.columns = draft.columns.filter(function (c) { return c.id !== id; });
+                draft.rows.forEach(function (row) { delete row.cells[id]; });
+                if (draft.labelColumnId === id) draft.labelColumnId = draft.columns[0] ? draft.columns[0].id : null;
+                if (omState.colDraft && omState.colDraft.id === id) { omState.colDraft = null; omState.colEditingId = null; }
+                closePicker(false);
+                renderObjectTableStep();
+            });
+            actions.appendChild(removeBtn);
+        }
+        const closeBtn = createEl('button', 'tf-mini-btn', 'Close');
+        closeBtn.type = 'button';
+        closeBtn.title = 'Close column settings without saving changes';
+        closeBtn.addEventListener('click', function () {
+            closePicker(false);
+            omState.colDraft = null;
+            omState.colEditingId = null;
+            renderObjectTableStep();
+        });
+        actions.appendChild(closeBtn);
+        const saveBtn = createEl('button', 'btn-primary tf-btn tf-btn--sm', 'Save column');
+        saveBtn.type = 'button';
+        saveBtn.addEventListener('click', saveObjectColumn);
+        actions.appendChild(saveBtn);
+        return actions;
+    }
+
+    function buildObjectCell(row, column) {
+        if (column.type === 'text' && column.textMode === 'choices') {
+            const select = createEl('select', 'object-cell object-cell-select');
+            const placeholder = createEl('option', null, column.allowEmpty ? '\u2014' : 'Select\u2026');
+            placeholder.value = '';
+            if (!column.allowEmpty) placeholder.disabled = true;
+            placeholder.selected = !row.cells[column.id];
+            select.appendChild(placeholder);
+            column.options.forEach(function (opt) { const o = createEl('option', null, opt); o.value = opt; if (row.cells[column.id] === opt) o.selected = true; select.appendChild(o); });
+            select.addEventListener('change', function () { row.cells[column.id] = select.value; hideObjectErrorBox('object-form-error'); });
+            return select;
+        }
+        if (column.type === 'text') {
+            const input = createEl('input', 'object-cell');
+            input.type = 'text'; input.value = row.cells[column.id] || ''; input.placeholder = column.allowEmpty ? 'Optional value' : 'Value'; input.autocomplete = 'off';
+            input.addEventListener('input', function () { row.cells[column.id] = input.value; hideObjectErrorBox('object-form-error'); });
+            return input;
+        }
+
+        // Temporal cells reuse the custom date/time pickers.
+        const config = { label: column.label, type: column.type, format: column.format, textMode: 'free', options: [], allowEmpty: column.allowEmpty };
+        const wrap = createEl('div', 'object-cell-picker-wrap');
+        const trigger = createEl('button', 'tf-picker-trigger object-cell-picker');
+        trigger.type = 'button';
+        trigger.setAttribute('aria-haspopup', 'dialog');
+        trigger.setAttribute('aria-expanded', 'false');
+        trigger.setAttribute('aria-label', column.label + ': open picker');
+        const icon = createEl('span', 'tf-picker__icon'); icon.innerHTML = svgMarkup(column.type === 'date' ? 'calendar' : column.type === 'time' ? 'clock' : 'calendarClock', 14);
+        const initial = C.getFilledText(config, row.cells[column.id] || '');
+        const valueSpan = createEl('span', 'tf-picker__value', initial !== null ? initial : 'Select\u2026');
+        const chevron = createEl('span', 'tf-picker__chevron'); chevron.innerHTML = svgMarkup('chevron', 13);
+        trigger.classList.toggle('has-value', initial !== null);
+        trigger.append(icon, valueSpan, chevron);
+        trigger.addEventListener('click', function (event) {
+            event.stopPropagation();
+            openPicker(null, {
+                placeholder: config,
+                trigger: trigger,
+                raw: row.cells[column.id] || '',
+                onCommit: function (raw) {
+                    row.cells[column.id] = raw;
+                    const formatted = C.getFilledText(config, raw);
+                    valueSpan.textContent = formatted !== null ? formatted : 'Select\u2026';
+                    trigger.classList.toggle('has-value', formatted !== null);
+                    if (clearBtn) clearBtn.hidden = formatted === null;
+                    hideObjectErrorBox('object-form-error');
+                }
+            });
+        });
+        wrap.appendChild(trigger);
+        let clearBtn = null;
+        if (column.allowEmpty) {
+            clearBtn = createEl('button', 'tf-iconbtn tf-iconbtn--xs object-cell-clear');
+            clearBtn.type = 'button'; clearBtn.innerHTML = svgMarkup('x', 12); clearBtn.title = 'Clear ' + column.label; clearBtn.setAttribute('aria-label', 'Clear ' + column.label);
+            clearBtn.hidden = initial === null;
+            clearBtn.addEventListener('click', function () {
+                closePicker(false);
+                row.cells[column.id] = '';
+                valueSpan.textContent = 'Select\u2026';
+                trigger.classList.remove('has-value');
+                clearBtn.hidden = true;
+            });
+            wrap.appendChild(clearBtn);
+        }
+        return wrap;
+    }
+
+    function startColumnEditor(columnId, options) {
+        if (!omState) return;
+        const opts = options || {};
+        const shouldFocus = opts.focus !== false;
+        closePicker(false);
+        const draft = omState.draft;
+        const existing = columnId ? draft.columns.find(function (c) { return c.id === columnId; }) : null;
+        let column;
+        if (existing) {
+            column = { id: existing.id, label: existing.label, type: existing.type, format: existing.format || C.DEFAULT_FORMATS.date, textMode: existing.textMode === 'choices' ? 'choices' : 'free', options: existing.options && existing.options.length >= 2 ? existing.options.slice() : ['Yes', 'No'], allowEmpty: existing.allowEmpty === true };
+        } else {
+            column = createEmptyColumnDraft();
+        }
+        omState.colDraft = column;
+        omState.colEditingId = existing ? existing.id : null;
+        if (window.innerWidth > 820) {
+            omState.step = 'table';
+            omState.desktopSplit = false;
+            renderObjectTableStep();
+            if (shouldFocus) {
+                const labelInput = document.querySelector('.object-column-panel .object-col-label');
+                if (labelInput) { labelInput.focus({ preventScroll: true }); labelInput.select(); }
+            }
+        } else {
+            omState.step = 'column';
+            omState.desktopSplit = false;
+            renderObjectColumnStep();
+            if (shouldFocus) {
+                const labelInput = document.querySelector('.object-col-label');
+                if (labelInput) { labelInput.focus({ preventScroll: true }); labelInput.select(); }
+            }
+        }
+    }
+
+    function buildObjectSegmented(options, current, onChange) {
+        const seg = createEl('div', 'segmented');
+        options.forEach(function (entry) {
+            const label = createEl('label', 'segmented__opt');
+            const radio = createEl('input'); radio.type = 'radio'; radio.name = 'om-seg-' + Math.random().toString(36).slice(2); radio.value = entry[0]; radio.checked = current === entry[0];
+            radio.addEventListener('change', function () { if (radio.checked) onChange(entry[0]); });
+            label.append(radio, createEl('span', null, entry[1]));
+            seg.appendChild(label);
+        });
+        return seg;
+    }
+
+    function renderObjectColumnPanelBody(container) {
+        const draft = omState.draft;
+        const column = omState.colDraft;
+
+        const errorBox = makeObjectErrorBox('object-column-error');
+        container.appendChild(errorBox);
+
+        const labelGroup = createEl('div', 'tf-form-group');
+        const label = createEl('label', 'label-brutal', 'Column name'); label.htmlFor = 'om-col-label';
+        const input = createEl('input', 'input-brutal object-col-label');
+        input.type = 'text'; input.id = 'om-col-label'; input.maxLength = 40; input.autocomplete = 'off'; input.spellcheck = false; input.placeholder = 'e.g. Name'; input.value = column.label;
+        input.addEventListener('input', function () { column.label = input.value; hideObjectErrorBox('object-column-error'); });
+        const hint = createEl('p', 'tf-hint'); hint.append(document.createTextNode('Appears in tokens as ')); const code = createEl('code', null, '{{' + (draft.name.trim() || 'Object') + '.' + (column.label.trim() || 'Column') + '}}'); hint.appendChild(code); hint.append(document.createTextNode('. Avoid "." in column names.'));
+        labelGroup.append(label, input, hint);
+        container.appendChild(labelGroup);
+
+        const typeGroup = createEl('div', 'tf-form-group');
+        typeGroup.appendChild(createEl('span', 'label-brutal', 'Type'));
+        typeGroup.appendChild(buildObjectSegmented([['text', 'Text'], ['date', 'Date'], ['time', 'Time'], ['datetime', 'Date & time']], column.type, function (value) {
+            column.type = value;
+            if (value !== 'text') { column.format = C.DEFAULT_FORMATS[value]; }
+            refreshColumnEditorView();
+            hideObjectErrorBox('object-column-error');
+        }));
+        container.appendChild(typeGroup);
+
+        const config = createEl('div', 'tf-config');
+        if (column.type === 'text') {
+            const block = createEl('div', 'tf-config__block');
+            const modeLabel = createEl('span', 'label-brutal', 'Input');
+            block.appendChild(modeLabel);
+            block.appendChild(buildObjectSegmented([['free', 'Free text'], ['choices', 'Fixed choices']], column.textMode, function (value) {
+                column.textMode = value; if (value === 'choices' && column.options.length < 2) column.options = ['Yes', 'No']; refreshColumnEditorView(); hideObjectErrorBox('object-column-error');
+            }));
+            config.appendChild(block);
+            if (column.textMode === 'choices') {
+                const optsBlock = createEl('div', 'tf-config__block');
+                const head = createEl('div', 'tf-choices-head');
+                head.append(createEl('span', 'label-brutal', 'Options'), createEl('span', 'tf-tag', column.options.length <= 2 ? '2 options \u00b7 segmented control' : column.options.length + ' options \u00b7 dropdown'));
+                const list = createEl('div');
+                column.options.forEach(function (opt, index) {
+                    const row = createEl('div', 'tf-option-row');
+                    const optInput = createEl('input', 'input-brutal');
+                    optInput.type = 'text'; optInput.value = opt; optInput.placeholder = 'Option ' + (index + 1); optInput.maxLength = 60; optInput.autocomplete = 'off'; optInput.setAttribute('aria-label', 'Option ' + (index + 1));
+                    optInput.addEventListener('input', function () { column.options[index] = optInput.value; hideObjectErrorBox('object-column-error'); });
+                    const remove = createEl('button', 'tf-iconbtn tf-iconbtn--xs'); remove.type = 'button'; remove.innerHTML = svgMarkup('x', 14); remove.disabled = column.options.length <= 2; remove.title = remove.disabled ? 'At least two options are required' : 'Remove option'; remove.setAttribute('aria-label', 'Remove option ' + (index + 1));
+                    remove.addEventListener('click', function () { if (column.options.length <= 2) return; column.options.splice(index, 1); refreshColumnEditorView(); });
+                    row.append(optInput, remove); list.appendChild(row);
+                });
+                const addBtn = createEl('button', 'tf-text-btn'); addBtn.type = 'button'; addBtn.innerHTML = svgMarkup('plus', 13) + '<span>Add option</span>'; addBtn.disabled = column.options.length >= C.MAX_OPTIONS;
+                addBtn.addEventListener('click', function () { if (column.options.length >= C.MAX_OPTIONS) return; column.options.push(''); refreshColumnEditorView(); const inputs = els.omBody.querySelectorAll('.tf-option-row input'); if (inputs.length) inputs[inputs.length - 1].focus(); });
+                optsBlock.append(head, list, addBtn, createEl('p', 'tf-hint', 'Two options show as a segmented control in the fill form; three or more as a dropdown. In this table, choices use a dropdown.'));
+                config.appendChild(optsBlock);
+            }
+        } else {
+            const presets = C.getFormatPresets(column.type);
+            let pattern = column.format || C.DEFAULT_FORMATS[column.type];
+            const isPreset = presets.some(function (p) { return p.value === pattern; });
+            const block = createEl('div', 'tf-config__block');
+            const formatLabel = createEl('label', 'label-brutal', 'Format'); formatLabel.htmlFor = 'om-format-select';
+            const select = createEl('select', 'select-brutal tf-select'); select.id = 'om-format-select';
+            presets.forEach(function (p) { const o = createEl('option', null, p.label); o.value = p.value; select.appendChild(o); });
+            const customOpt = createEl('option', null, 'Custom format\u2026'); customOpt.value = '__custom'; select.appendChild(customOpt);
+            select.value = isPreset ? pattern : '__custom';
+            const customWrap = createEl('div', 'tf-config__block'); customWrap.id = 'om-format-custom-wrap'; customWrap.hidden = isPreset;
+            const customLabel = createEl('label', 'label-brutal', 'Custom format'); customLabel.htmlFor = 'om-format-custom';
+            const customInput = createEl('input', 'input-brutal'); customInput.type = 'text'; customInput.id = 'om-format-custom'; customInput.maxLength = 100; customInput.autocomplete = 'off'; customInput.spellcheck = false; customInput.value = pattern;
+            const tokensHint = createEl('p', 'tf-hint', 'Wrap literal words in [brackets], e.g. [at]. Tokens: YYYY YY MMMM MMM MM M DD D dddd ddd HH H hh h mm m A a');
+            customWrap.append(customLabel, customInput, tokensHint);
+            const preview = createEl('div', 'tf-format-preview'); preview.id = 'om-format-preview';
+            preview.appendChild(createEl('span', null, 'Preview'));
+            const output = createEl('output'); output.id = 'om-format-output'; preview.appendChild(output);
+            function refreshPreview() {
+                const p = (column.format || '').trim();
+                if (!p) { output.textContent = 'Enter a format'; preview.classList.add('tf-format-preview--invalid'); return; }
+                const sample = C.formatTemporal(column.type, p, C.SAMPLE_RAW[column.type]);
+                if (sample === null || sample === '') { output.textContent = 'Invalid format'; preview.classList.add('tf-format-preview--invalid'); return; }
+                output.textContent = sample; preview.classList.remove('tf-format-preview--invalid');
+            }
+            select.addEventListener('change', function () {
+                if (select.value === '__custom') { customWrap.hidden = false; customInput.value = column.format || pattern; customInput.focus(); }
+                else { column.format = select.value; customWrap.hidden = true; customInput.value = select.value; }
+                hideObjectErrorBox('object-column-error'); refreshPreview();
+            });
+            customInput.addEventListener('input', function () { column.format = customInput.value; hideObjectErrorBox('object-column-error'); refreshPreview(); });
+            block.append(formatLabel, select);
+            config.append(block, customWrap, preview);
+            refreshPreview();
+        }
+        container.appendChild(config);
+
+        const allowGroup = createEl('div', 'tf-form-group');
+        const allowLabel = createEl('label', 'tf-check');
+        const allowInput = createEl('input'); allowInput.type = 'checkbox'; allowInput.checked = column.allowEmpty;
+        allowInput.addEventListener('change', function () { column.allowEmpty = allowInput.checked; });
+        const allowBox = createEl('span', 'tf-check__box'); allowBox.setAttribute('aria-hidden', 'true');
+        const allowText = createEl('span', 'tf-check__text'); allowText.append(createEl('strong', null, 'Allow empty'), createEl('small', null, 'Cells in this column may be left blank. They are omitted from the message.'));
+        allowLabel.append(allowInput, allowBox, allowText);
+        allowGroup.appendChild(allowLabel);
+        container.appendChild(allowGroup);
+
+        if (omState.colEditingId && omState.original) {
+            const savedColumn = (omState.original.columns || []).find(function (c) { return c.id === omState.colEditingId; });
+            if (savedColumn) {
+                const used = C.countScopedTokenOccurrences(templateText(), omState.original.name, savedColumn.label);
+                const note = createEl('p', 'tf-hint', used ? 'This column is used ' + used + ' time' + (used === 1 ? '' : 's') + ' in the message. Removing it removes those tokens when you click Done on the object.' : 'This column isn\u2019t used in the message yet.');
+                container.appendChild(note);
+            }
+        }
+
+    }
+
+    function renderColumnFooter() {
+        els.omFoot.replaceChildren();
+        const backBtn = createEl('button', 'btn-secondary tf-btn tf-btn--sm');
+        backBtn.type = 'button';
+        backBtn.innerHTML = svgMarkup('chevronLeft', 14) + '<span>Back to table</span>';
+        backBtn.addEventListener('click', function () { closePicker(false); closeColumnEditorToTable(); });
+        els.omFoot.appendChild(backBtn);
+
+        const right = createEl('div', 'tf-modal__foot-right');
+        if (omState.colEditingId) {
+            const removeBtn = createEl('button', 'tf-btn--danger-ghost');
+            removeBtn.type = 'button';
+            removeBtn.innerHTML = svgMarkup('trash', 13) + '<span>Remove column</span>';
+            removeBtn.addEventListener('click', function () {
+                const draft = omState.draft;
+                const id = omState.colEditingId;
+                draft.columns = draft.columns.filter(function (c) { return c.id !== id; });
+                draft.rows.forEach(function (row) { delete row.cells[id]; });
+                if (draft.labelColumnId === id) draft.labelColumnId = draft.columns[0] ? draft.columns[0].id : null;
+                closePicker(false);
+                closeColumnEditorToTable();
+            });
+            right.appendChild(removeBtn);
+        }
+        const saveBtn = createEl('button', 'btn-primary tf-btn tf-btn--sm', 'Save column');
+        saveBtn.type = 'button';
+        saveBtn.addEventListener('click', saveObjectColumn);
+        right.appendChild(saveBtn);
+        els.omFoot.appendChild(right);
+    }
+
+    function refreshColumnEditorView() {
+        if (!omState) return;
+        if (omState.step === 'column') renderObjectColumnStep();
+        else renderObjectTableStep();
+    }
+
+    function clearColumnSplitClasses() {
+        els.omBody.classList.remove('object-body--split');
+        const panelEl = els.objectModal.querySelector('.tf-modal__panel');
+        if (panelEl) panelEl.classList.remove('object-panel--split');
+    }
+
+    function renderObjectColumnStep() {
+        const draft = omState.draft;
+        omState.desktopSplit = false;
+        els.omEyebrow.textContent = draft.name.trim() || 'Object';
+        els.omTitle.textContent = omState.colEditingId ? 'Edit column' : 'Add column';
+        els.omBody.replaceChildren();
+        els.omFoot.replaceChildren();
+        clearColumnSplitClasses();
+        renderObjectColumnPanelBody(els.omBody);
+        renderColumnFooter();
+    }
+
+    function closeColumnEditorToTable() {
+        if (!omState) return;
+        omState.step = 'table';
+        omState.colDraft = null;
+        omState.colEditingId = null;
+        omState.desktopSplit = false;
+        clearColumnSplitClasses();
+        renderObjectModal();
+    }
+
+    function openDesktopColumnPanel() {
+        const draft = omState.draft;
+        const body = els.omBody;
+        els.omEyebrow.textContent = draft.name.trim() || 'Object';
+        els.omTitle.textContent = omState.colEditingId ? 'Edit column' : 'Add column';
+        els.omFoot.replaceChildren();
+        body.classList.add('object-body--split');
+        const panelEl = els.objectModal.querySelector('.tf-modal__panel');
+        if (panelEl) panelEl.classList.add('object-panel--split');
+
+        const main = createEl('div', 'object-column-main');
+        while (body.firstChild) main.appendChild(body.firstChild);
+        main.inert = true;
+
+        const columnPanel = createEl('aside', 'object-column-panel');
+        columnPanel.setAttribute('aria-label', 'Column settings');
+        const panelHead = createEl('div', 'object-column-panel__head');
+        panelHead.append(createEl('p', 'tf-eyebrow', 'Column settings'), createEl('h3', null, omState.colEditingId ? 'Edit column' : 'Add column'));
+        columnPanel.appendChild(panelHead);
+        renderObjectColumnPanelBody(columnPanel);
+        body.append(main, columnPanel);
+        renderColumnFooter();
+
+        const labelInput = columnPanel.querySelector('.object-col-label');
+        if (labelInput) { labelInput.focus({ preventScroll: true }); labelInput.select(); }
+    }
+
+    function templateText() {
+        const t = getActiveTemplate();
+        return t ? t.text : '';
+    }
+
+    function saveObjectColumn() {
+        if (!omState) return;
+        closePicker(false);
+        const draft = omState.draft;
+        const column = omState.colDraft;
+        const issues = [];
+        const labelErr = C.getColumnLabelError(column.label, { columns: draft.columns }, omState.colEditingId);
+        if (labelErr) issues.push(labelErr);
+        let options = [];
+        let format = '';
+        if (column.type === 'text') {
+            if (column.textMode === 'choices') {
+                const optErr = C.getChoicesError(column.options);
+                if (optErr) issues.push(optErr);
+                else options = column.options.map(function (o) { return String(o).trim(); });
+            }
+        } else {
+            format = (column.format || '').trim();
+            if (!format) issues.push('Enter a ' + (column.type === 'datetime' ? 'date and time' : column.type) + ' format.');
+        }
+        if (issues.length) { showObjectErrors(document.getElementById('object-column-error'), issues); return; }
+
+        const normalized = {
+            id: column.id,
+            label: column.label.trim(),
+            type: column.type,
+            format: column.type === 'text' ? '' : format,
+            textMode: column.type === 'text' ? column.textMode : 'free',
+            options: options,
+            allowEmpty: column.allowEmpty === true
+        };
+        if (omState.colEditingId) {
+            const index = draft.columns.findIndex(function (c) { return c.id === omState.colEditingId; });
+            if (index >= 0) draft.columns[index] = normalized;
+        } else {
+            draft.columns.push(normalized);
+            draft.rows.forEach(function (row) { if (!row.cells) row.cells = {}; if (row.cells[normalized.id] === undefined) row.cells[normalized.id] = ''; });
+            if (!draft.labelColumnId) draft.labelColumnId = normalized.id;
+            if (draft.columns.length === 1 && draft.rows.length === 0) {
+                draft.rows.push({ id: C.genId('r'), cells: { [normalized.id]: '' } });
+            }
+        }
+        if (omState.step === 'column') {
+            closeColumnEditorToTable();
+        } else {
+            omState.colEditingId = normalized.id;
+            omState.colDraft = {
+                id: normalized.id,
+                label: normalized.label,
+                type: normalized.type,
+                format: normalized.type === 'text' ? C.DEFAULT_FORMATS.date : (normalized.format || C.DEFAULT_FORMATS[normalized.type]),
+                textMode: normalized.type === 'text' ? normalized.textMode : 'free',
+                options: normalized.type === 'text' && normalized.textMode === 'choices' ? normalized.options.slice() : ['Yes', 'No'],
+                allowEmpty: normalized.allowEmpty === true
+            };
+            renderObjectTableStep();
+            const labelInput = document.querySelector('.object-column-panel .object-col-label');
+            if (labelInput) { labelInput.focus({ preventScroll: true }); labelInput.select(); }
+        }
+    }
+
+    function saveObjectModal() {
+        if (!omState) return;
+        closePicker(false);
+        const template = getActiveTemplate();
+        if (!template) return;
+        const draft = omState.draft;
+        const issues = [];
+        const nameErr = C.getObjectNameError(draft.name, template, omState.mode === 'edit' ? omState.editingId : null);
+        if (nameErr) issues.push(nameErr);
+        const dataIssues = C.getObjectDataErrors(draft);
+        dataIssues.forEach(function (issue) { if (issues.indexOf(issue) === -1) issues.push(issue); });
+        if (issues.length) {
+            showObjectErrors(document.getElementById('object-form-error'), issues);
+            const errBox = document.getElementById('object-form-error');
+            if (errBox) errBox.scrollIntoView({ block: 'nearest' });
+            return;
+        }
+
+        const newName = draft.name.trim();
+        const original = omState.original;
+        const sectionId = (draft.sectionId && template.sections.some(function (s) { return s.id === draft.sectionId; })) ? draft.sectionId : null;
+        const labelColumnId = (draft.labelColumnId && draft.columns.some(function (c) { return c.id === draft.labelColumnId; })) ? draft.labelColumnId : draft.columns[0].id;
+
+        function cleanColumns() {
+            return draft.columns.map(function (c) {
+                return { id: c.id, label: c.label, type: c.type, format: c.type === 'text' ? '' : c.format, textMode: c.type === 'text' ? c.textMode : 'free', options: c.type === 'text' && c.textMode === 'choices' ? c.options.slice() : [], allowEmpty: c.allowEmpty === true };
+            });
+        }
+        function cleanRows() {
+            return draft.rows.map(function (row) {
+                const cells = {};
+                draft.columns.forEach(function (c) { cells[c.id] = (row.cells && typeof row.cells[c.id] === 'string') ? row.cells[c.id] : ''; });
+                return { id: row.id, cells: cells };
+            });
+        }
+
+        if (original) {
+            (original.columns || []).forEach(function (oldColumn) {
+                const newColumn = draft.columns.find(function (c) { return c.id === oldColumn.id; });
+                if (newColumn) {
+                    if (newColumn.label !== oldColumn.label || newName !== original.name) {
+                        template.text = C.replaceScopedTokenInText(template.text, original.name, oldColumn.label, newName, newColumn.label);
+                    }
+                } else {
+                    template.text = C.replaceScopedTokenInText(template.text, original.name, oldColumn.label, null, null);
+                }
+            });
+            const saved = (template.objects || []).find(function (o) { return o.id === draft.id; });
+            if (!saved) { closeObjectModal(); return; }
+            saved.name = newName;
+            saved.sectionId = sectionId;
+            saved.allowEmpty = draft.allowEmpty === true;
+            saved.labelColumnId = labelColumnId;
+            saved.columns = cleanColumns();
+            saved.rows = cleanRows();
+        } else {
+            template.objects = Array.isArray(template.objects) ? template.objects : [];
+            template.objects.push({
+                id: draft.id,
+                name: newName,
+                sectionId: sectionId,
+                allowEmpty: draft.allowEmpty === true,
+                labelColumnId: labelColumnId,
+                columns: cleanColumns(),
+                rows: cleanRows()
+            });
+        }
+
+        touchTemplate(template);
+        closeObjectModal();
+        syncEditorAfterModelChange({ focus: true });
+        scheduleSave();
+    }
+
+    function requestDeleteObject() {
+        if (!omState || !omState.original) return;
+        const template = getActiveTemplate();
+        if (!template) return;
+        const objectId = omState.original.id;
+        let count = 0;
+        (omState.original.columns || []).forEach(function (column) {
+            count += C.countScopedTokenOccurrences(template.text, omState.original.name, column.label);
+        });
+        const title = 'Delete \u201c' + omState.original.name + '\u201d?';
+        closeObjectModal();
+        openConfirmDialog({
+            eyebrow: 'Delete object',
+            title: title,
+            message: count > 0
+                ? 'The object and its rows are removed. Its properties are used ' + count + ' time' + (count === 1 ? '' : 's') + ' in the message; those insertions will be removed too.'
+                : 'The object and its rows are removed from this template.',
+            confirmLabel: 'Delete object',
+            danger: true,
+            onConfirm: function () { deleteObjectFromTemplate(template.id, objectId); }
+        });
+    }
+
+    function deleteObjectFromTemplate(templateId, objectId) {
+        const template = getTemplateById(templateId);
+        if (!template) return;
+        const object = (template.objects || []).find(function (o) { return o.id === objectId; });
+        if (!object) return;
+        (object.columns || []).forEach(function (column) {
+            template.text = C.replaceScopedTokenInText(template.text, object.name, column.label, null, null);
+        });
+        template.objects = (template.objects || []).filter(function (o) { return o.id !== objectId; });
+        if (fillValues[templateId]) delete fillValues[templateId][objectId];
+        touchTemplate(template);
+        if (library.activeTemplateId === templateId && viewMode === 'edit') {
+            syncEditorAfterModelChange({ focus: true });
+            scheduleSave();
+        } else {
+            scheduleSave();
+            renderApp();
+        }
+    }
     // ==================== Custom date / time pickers ====================
 
     const PICKER_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -2302,7 +3497,14 @@
         if (!pickerState) return;
         const fieldId = pickerState.fieldId;
         const trigger = pickerState.trigger;
+        const onCommit = pickerState.onCommit;
         closePicker(false);
+
+        if (typeof onCommit === 'function') {
+            onCommit(raw);
+            if (trigger && document.contains(trigger)) trigger.focus({ preventScroll: true });
+            return;
+        }
 
         const template = getActiveTemplate();
         if (!template || viewMode !== 'fill') return;
@@ -2368,19 +3570,33 @@
         }
     }
 
-    function openPicker(fieldId) {
-        const template = getActiveTemplate();
-        if (!template || viewMode !== 'fill') return;
-        const placeholder = template.placeholders.find(function (p) { return p.id === fieldId; });
-        if (!placeholder || placeholder.type === 'text') return;
-        const trigger = els.viewRoot.querySelector('.tf-picker-trigger[data-field-id="' + cssEscape(fieldId) + '"]');
-        if (!trigger) return;
+    function openPicker(fieldId, virtualOptions) {
+        let placeholder = null;
+        let trigger = null;
+        let raw = '';
+        let onCommit = null;
+        let fieldKey = fieldId;
+
+        if (virtualOptions) {
+            placeholder = virtualOptions.placeholder;
+            trigger = virtualOptions.trigger;
+            raw = typeof virtualOptions.raw === 'string' ? virtualOptions.raw : '';
+            onCommit = typeof virtualOptions.onCommit === 'function' ? virtualOptions.onCommit : null;
+            fieldKey = null;
+        } else {
+            const template = getActiveTemplate();
+            if (!template || viewMode !== 'fill') return;
+            placeholder = template.placeholders.find(function (p) { return p.id === fieldId; });
+            if (!placeholder || placeholder.type === 'text') return;
+            trigger = els.viewRoot.querySelector('.tf-picker-trigger[data-field-id="' + cssEscape(fieldId) + '"]');
+            raw = getValues(template.id)[fieldId] || '';
+        }
+        if (!placeholder || !trigger || placeholder.type === 'text') return;
 
         closeTokenSuggestions();
         closeMenu(false);
         closePicker(false);
 
-        const raw = getValues(template.id)[fieldId] || '';
         const now = new Date();
         const today = {
             year: now.getFullYear(),
@@ -2443,14 +3659,15 @@
 
         pickerState = {
             type: placeholder.type,
-            fieldId: fieldId,
+            fieldId: fieldKey,
             placeholder: placeholder,
             trigger: trigger,
             el: el,
             draft: draft,
             viewYear: viewYear,
             viewMonth: viewMonth,
-            today: today
+            today: today,
+            onCommit: onCommit
         };
 
         trigger.setAttribute('aria-expanded', 'true');
@@ -2823,14 +4040,14 @@
         const triggerStart = caret - match[0].length;
         const query = match[1].trim();
         const lower = query.toLowerCase();
-        const all = template.placeholders.slice();
+        const all = C.getFieldCatalog(template).fields;
         let items = all;
 
         if (lower) {
-            items = all.filter(function (p) { return p.label.toLowerCase().indexOf(lower) !== -1; });
+            items = all.filter(function (p) { return C.getFieldToken(p).slice(2, -2).toLowerCase().indexOf(lower) !== -1; });
             items.sort(function (a, b) {
-                const aPrefix = a.label.toLowerCase().startsWith(lower) ? 0 : 1;
-                const bPrefix = b.label.toLowerCase().startsWith(lower) ? 0 : 1;
+                const aPrefix = C.getFieldToken(a).slice(2, -2).toLowerCase().startsWith(lower) ? 0 : 1;
+                const bPrefix = C.getFieldToken(b).slice(2, -2).toLowerCase().startsWith(lower) ? 0 : 1;
                 return aPrefix - bPrefix;
             });
         }
@@ -2857,9 +4074,11 @@
                 option.tabIndex = -1;
                 option.setAttribute('role', 'option');
                 option.setAttribute('aria-selected', String(index === 0));
+                const fieldMeta = suggestionMeta(placeholder);
+                const metaText = placeholder.kind === 'property' ? placeholder.objectName + ' · ' + fieldMeta : fieldMeta;
                 option.append(
-                    createEl('span', 'tf-suggest__token', '{{' + placeholder.label + '}}'),
-                    createEl('span', 'tf-suggest__meta', suggestionMeta(placeholder))
+                    createEl('span', 'tf-suggest__token', C.getFieldToken(placeholder)),
+                    createEl('span', 'tf-suggest__meta', metaText)
                 );
                 list.appendChild(option);
             });
@@ -2900,7 +4119,7 @@
 
         const start = tokenSuggest.start;
         const end = tokenSuggest.end;
-        const token = '{{' + placeholder.label + '}}';
+        const token = C.getFieldToken(placeholder);
         closeTokenSuggestions();
 
         const length = editor.value.length;
@@ -3758,6 +4977,7 @@
             name: 'Untitled template',
             text: '',
             placeholders: [],
+            objects: [],
             sections: [],
             createdAt: now,
             updatedAt: now
@@ -3799,7 +5019,7 @@
         const template = getActiveTemplate();
         if (!template) return;
 
-        if (!template.text.trim() && template.placeholders.length === 0) {
+        if (!template.text.trim() && template.placeholders.length === 0 && (!template.objects || template.objects.length === 0)) {
             openConfirmDialog({
                 eyebrow: 'Blank template',
                 title: 'Discard this blank template?',
@@ -3855,6 +5075,7 @@
         flushSave();
 
         const meetingSection = { id: C.genId('s'), name: 'Meeting details' };
+        const contactSection = { id: C.genId('s'), name: 'Follow-up contact' };
         const signoffSection = { id: C.genId('s'), name: 'Sign-off' };
         const makePlaceholder = function (label, type, extra) {
             const merged = extra || {};
@@ -3881,14 +5102,35 @@
         const notes = makePlaceholder('Notes', 'text', { allowEmpty: true, sectionId: meetingSection.id });
         const sender = makePlaceholder('Your name', 'text', { sectionId: signoffSection.id });
 
-        const text = 'Hi {{Name}},\n\nThanks for your time on {{Date}} at {{Time}}. Next step: {{Next step}}.\n\n{{Notes}}\n\nBest regards,\n{{Your name}}';
+        const contactNameId = C.genId('c');
+        const contactPhoneId = C.genId('c');
+        const contactRoleId = C.genId('c');
+        const contact = {
+            id: C.genId('o'),
+            name: 'Contact',
+            sectionId: contactSection.id,
+            allowEmpty: false,
+            labelColumnId: contactNameId,
+            columns: [
+                { id: contactNameId, label: 'Name', type: 'text', format: '', textMode: 'free', options: [], allowEmpty: false },
+                { id: contactPhoneId, label: 'Phone', type: 'text', format: '', textMode: 'free', options: [], allowEmpty: false },
+                { id: contactRoleId, label: 'Role', type: 'text', format: '', textMode: 'choices', options: ['Account manager', 'Support lead'], allowEmpty: false }
+            ],
+            rows: [
+                { id: C.genId('r'), cells: { [contactNameId]: 'Alex Morgan', [contactPhoneId]: '555-0100', [contactRoleId]: 'Account manager' } },
+                { id: C.genId('r'), cells: { [contactNameId]: 'Jamie Lee', [contactPhoneId]: '555-0101', [contactRoleId]: 'Support lead' } }
+            ]
+        };
+
+        const text = 'Hi {{Name}},\n\nThanks for your time on {{Date}} at {{Time}}. Next step: {{Next step}}.\n\nFor follow-up, contact {{Contact.Name}} ({{Contact.Role}}) at {{Contact.Phone}}.\n\n{{Notes}}\n\nBest regards,\n{{Your name}}';
         const now = Date.now();
         const template = {
             id: C.genId('t'),
             name: C.uniqueName('Meeting follow-up', ' (example)', library.templates),
             text: text,
             placeholders: [name, date, time, nextStep, notes, sender],
-            sections: [meetingSection, signoffSection],
+            objects: [contact],
+            sections: [meetingSection, contactSection, signoffSection],
             createdAt: now,
             updatedAt: now
         };
@@ -4001,8 +5243,10 @@
 
     function exportTemplateMeta(template) {
         const placeholders = template.placeholders.length;
+        const objects = (template.objects || []).length;
         const sections = template.sections.length;
         const parts = [placeholders + ' placeholder' + (placeholders === 1 ? '' : 's')];
+        if (objects) parts.push(objects + ' object' + (objects === 1 ? '' : 's'));
         if (sections) parts.push(sections + ' section' + (sections === 1 ? '' : 's'));
         return parts.join(' \u00b7 ');
     }
@@ -4238,6 +5482,26 @@
         );
         wrap.appendChild(placeholderFields);
 
+        const objectFields = createEl('p');
+        objectFields.append(
+            document.createTextNode('Objects (optional): '),
+            createEl('code', null, 'name'),
+            document.createTextNode(', optional '),
+            createEl('code', null, 'section'),
+            document.createTextNode(' and '),
+            createEl('code', null, 'allowEmpty'),
+            document.createTextNode(', '),
+            createEl('code', null, 'labelColumn'),
+            document.createTextNode(' (column used to name each row), '),
+            createEl('code', null, 'columns'),
+            document.createTextNode(' (same fields as placeholders, without section), and '),
+            createEl('code', null, 'rows'),
+            document.createTextNode(' (objects keyed by column name). Tokens use '),
+            createEl('code', null, '{{Object.Column}}'),
+            document.createTextNode('.')
+        );
+        wrap.appendChild(objectFields);
+
         const example =
             '{\n' +
             '  "name": "My template",\n' +
@@ -4289,8 +5553,10 @@
         const metaParts = [];
         if (result.ok) {
             const placeholderCount = result.template.placeholders.length;
+            const objectCount = (result.template.objects || []).length;
             const sectionCount = result.template.sections.length;
             metaParts.push(placeholderCount + ' placeholder' + (placeholderCount === 1 ? '' : 's'));
+            if (objectCount) metaParts.push(objectCount + ' object' + (objectCount === 1 ? '' : 's'));
             if (sectionCount) metaParts.push(sectionCount + ' section' + (sectionCount === 1 ? '' : 's'));
         } else {
             metaParts.push('Needs fixing');
@@ -4303,10 +5569,15 @@
         const preview = createEl('p', 'import-card__preview' + (rawText.trim() ? '' : ' is-empty'), makeImportExcerpt(rawText));
         card.appendChild(preview);
 
-        if (result.ok && result.template.placeholders.length) {
+        if (result.ok && (result.template.placeholders.length || (result.template.objects || []).length)) {
             const chips = createEl('div', 'import-card__labels');
             result.template.placeholders.forEach(function (placeholder) {
                 chips.appendChild(createEl('span', 'import-chip', '{{' + placeholder.label + '}}'));
+            });
+            (result.template.objects || []).forEach(function (object) {
+                (object.columns || []).forEach(function (column) {
+                    chips.appendChild(createEl('span', 'import-chip', '{{' + object.name + '.' + column.label + '}}'));
+                });
             });
             card.appendChild(chips);
         }
@@ -4638,17 +5909,24 @@
         const section = template.sections.find(function (s) { return s.id === sectionId; });
         if (!section) return;
         const count = template.placeholders.filter(function (p) { return p.sectionId === sectionId; }).length;
+        const objectCount = (template.objects || []).filter(function (o) { return o.sectionId === sectionId; }).length;
+        const movedParts = [];
+        if (count) movedParts.push(count + ' placeholder' + (count === 1 ? '' : 's'));
+        if (objectCount) movedParts.push(objectCount + ' object' + (objectCount === 1 ? '' : 's'));
         openConfirmDialog({
             eyebrow: 'Delete section',
             title: 'Delete \u201c' + section.name + '\u201d?',
-            message: count > 0
-                ? count + ' placeholder' + (count === 1 ? '' : 's') + ' in this section will move to Ungrouped. The message text won\u2019t change.'
+            message: movedParts.length > 0
+                ? movedParts.join(' and ') + ' in this section will move to Ungrouped. The message text won\u2019t change.'
                 : 'This section is empty. Deleting it only removes the group.',
             confirmLabel: 'Delete section',
             danger: true,
             onConfirm: function () {
                 template.placeholders.forEach(function (p) {
                     if (p.sectionId === sectionId) p.sectionId = null;
+                });
+                (template.objects || []).forEach(function (o) {
+                    if (o.sectionId === sectionId) o.sectionId = null;
                 });
                 template.sections = template.sections.filter(function (s) { return s.id !== sectionId; });
                 editCollapsed.delete(sectionId);
@@ -4753,8 +6031,16 @@
             focusField(actionEl.dataset.fieldId);
             return;
         }
+        if (action === 'jump-object') {
+            focusObjectSelector(actionEl.dataset.objectId);
+            return;
+        }
         if (action === 'clear-field') {
             clearField(actionEl.dataset.fieldId);
+            return;
+        }
+        if (action === 'clear-object') {
+            clearObjectSelection(actionEl.dataset.objectId);
             return;
         }
         if (action === 'go-edit') {
@@ -4787,6 +6073,14 @@
             openPlaceholderModal({ mode: 'add', sectionId: actionEl.dataset.sectionId || '' });
             return;
         }
+        if (action === 'add-object') {
+            openObjectModal({ mode: 'add' });
+            return;
+        }
+        if (action === 'edit-object') {
+            openObjectModal({ mode: 'edit', id: actionEl.dataset.objectId });
+            return;
+        }
         if (action === 'rename-section') {
             renameSectionDialog(actionEl.dataset.sectionId);
             return;
@@ -4816,10 +6110,8 @@
                 suppressBadgeClick = false;
                 return;
             }
-            const template = getActiveTemplate();
-            if (!template) return;
-            const placeholder = template.placeholders.find(function (p) { return p.id === actionEl.dataset.phId; });
-            if (placeholder) insertPlaceholderToken(placeholder);
+            const token = actionEl.dataset.token;
+            if (token) insertTokenText(token);
             return;
         }
         if (action === 'create-from-token') {
@@ -4849,6 +6141,10 @@
             renderPreview();
             return;
         }
+        if (target.dataset.objectId) {
+            updateObjectValue(target.dataset.objectId, target.value);
+            return;
+        }
         if (target.dataset.fieldId && (target.tagName === 'SELECT' || target.type === 'radio' || target.classList.contains('tf-input'))) {
             updateFieldValue(target.dataset.fieldId, target.value);
         }
@@ -4860,6 +6156,10 @@
 
         if (target.id === 'template-text') {
             editorTouched = true;
+            return;
+        }
+        if (target.matches('input[data-object-id], select[data-object-id]')) {
+            if (target.dataset.firstField) setActiveField(target.dataset.firstField);
             return;
         }
         if (target.matches('input[data-field-id], select[data-field-id], textarea[data-field-id], button.tf-picker-trigger[data-field-id]')) {
@@ -4875,12 +6175,8 @@
         const target = event.target;
         const badge = target instanceof Element ? target.closest('.ph-badge') : null;
         if (!badge) return;
-        const template = getActiveTemplate();
-        if (!template) return;
-        const placeholder = template.placeholders.find(function (p) { return p.id === badge.dataset.phId; });
-        if (!placeholder) return;
-
-        const token = '{{' + placeholder.label + '}}';
+        const token = badge.dataset.token;
+        if (!token) return;
         dragDropToken = token;
         dragDropOffset = null;
         hideDropCaretIndicator();
@@ -5146,9 +6442,11 @@
     }
 
     function onWindowResize() {
-        if (window.innerWidth > 1024 && els.app && els.app.classList.contains('rail-open')) {
-            closeRail({ silent: true });
+        if (isDesktopRail() && els.app && els.app.classList.contains('rail-open')) {
+            els.app.classList.remove('rail-open');
+            els.railScrim.hidden = true;
         }
+        syncRailUi();
         closeMenu(false);
         closeTokenSuggestions();
         closePicker(false);
@@ -5203,6 +6501,13 @@
         els.dialogBody = document.getElementById('dialog-body');
         els.dialogFoot = document.getElementById('dialog-foot');
 
+        els.objectModal = document.getElementById('object-modal');
+        els.omEyebrow = document.getElementById('om-eyebrow');
+        els.omTitle = document.getElementById('om-title');
+        els.omClose = document.getElementById('om-close');
+        els.omBody = document.getElementById('om-body');
+        els.omFoot = document.getElementById('om-foot');
+
         els.importModal = document.getElementById('import-modal');
         els.imBody = document.getElementById('im-body');
         els.imClose = document.getElementById('im-close');
@@ -5212,7 +6517,7 @@
     }
 
     function bindStaticEvents() {
-        els.railToggle.addEventListener('click', openRail);
+        els.railToggle.addEventListener('click', onRailToggleClick);
         els.railClose.addEventListener('click', function () {
             closeRail({ silent: true });
             els.railToggle.focus({ preventScroll: true });
@@ -5235,6 +6540,8 @@
         els.railImport.addEventListener('click', openImportModal);
         els.importFile.addEventListener('change', onImportFileChange);
         els.railExport.addEventListener('click', openExportPicker);
+
+        els.omClose.addEventListener('click', closeObjectModal);
 
         els.imClose.addEventListener('click', closeImportModal);
         els.imCancel.addEventListener('click', closeImportModal);
@@ -5277,6 +6584,9 @@
         els.importModal.querySelectorAll('[data-modal-dismiss]').forEach(function (backdrop) {
             backdrop.addEventListener('click', requestCloseModal);
         });
+        els.objectModal.querySelectorAll('[data-modal-dismiss]').forEach(function (backdrop) {
+            backdrop.addEventListener('click', requestCloseModal);
+        });
 
         document.addEventListener('click', onDocumentClick);
         document.addEventListener('keydown', onDocumentKeyDown);
@@ -5297,6 +6607,7 @@
 
     async function init() {
         cacheEls();
+        syncRailUi();
         bindStaticEvents();
 
         const result = await initStorage();

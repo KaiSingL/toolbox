@@ -453,3 +453,143 @@ test('blank template document is an empty, fillable scaffold', function () {
     assert.ok(parsed.errors.some(function (e) { return /name is required/i.test(e); }));
     assert.ok(parsed.errors.some(function (e) { return /label is required/i.test(e); }));
 });
+test('object export/import round-trips without internal ids', function () {
+    const template = {
+        id: 't_obj', name: 'Intro', text: 'Hi {{Person.Name}} ({{Person.Role}}) — {{Person.Phone}} {{Note}}', sections: [{ id: 's1', name: 'People' }],
+        placeholders: [{ id: 'p1', label: 'Note', type: 'text', format: '', textMode: 'free', options: [], allowEmpty: true, sectionId: null }],
+        objects: [{
+            id: 'o1', name: 'Person', sectionId: 's1', allowEmpty: false, labelColumnId: 'c1',
+            columns: [
+                { id: 'c1', label: 'Name', type: 'text', format: '', textMode: 'free', options: [], allowEmpty: false },
+                { id: 'c2', label: 'Phone', type: 'text', format: '', textMode: 'free', options: [], allowEmpty: false },
+                { id: 'c3', label: 'Role', type: 'text', format: '', textMode: 'choices', options: ['Manager', 'Developer'], allowEmpty: false },
+                { id: 'c4', label: 'Since', type: 'date', format: 'YYYY-MM-DD', textMode: 'free', options: [], allowEmpty: true }
+            ],
+            rows: [
+                { id: 'r1', cells: { c1: 'Alice', c2: '555-0100', c3: 'Manager', c4: '2024-01-15' } },
+                { id: 'r2', cells: { c1: 'Bob', c2: '555-0101', c3: 'Developer', c4: '' } }
+            ]
+        }]
+    };
+    const doc = C.serializeTemplate(template);
+    assert.deepEqual(doc.objects[0], {
+        name: 'Person',
+        section: 'People',
+        labelColumn: 'Name',
+        columns: [
+            { label: 'Name', type: 'text' },
+            { label: 'Phone', type: 'text' },
+            { label: 'Role', type: 'text', options: ['Manager', 'Developer'] },
+            { label: 'Since', type: 'date', format: 'YYYY-MM-DD', allowEmpty: true }
+        ],
+        rows: [
+            { Name: 'Alice', Phone: '555-0100', Role: 'Manager', Since: '2024-01-15' },
+            { Name: 'Bob', Phone: '555-0101', Role: 'Developer', Since: '' }
+        ]
+    });
+    assert.equal(JSON.stringify(doc).includes('"id"'), false);
+    assert.equal(JSON.stringify(doc).includes('sectionId'), false);
+
+    const parsedDoc = C.parseImportDocument(doc);
+    const parsed = C.parseImportEntry(parsedDoc.entries[0]);
+    assert.equal(parsed.ok, true, JSON.stringify(parsed.errors));
+    assert.deepEqual(parsed.warnings, []);
+    const object = parsed.template.objects[0];
+    assert.equal(object.name, 'Person');
+    assert.equal(object.sectionId, parsed.template.sections[0].id);
+    assert.equal(object.columns.length, 4);
+    assert.equal(object.rows.length, 2);
+    assert.equal(object.rows[0].cells[object.columns[3].id], '2024-01-15');
+    assert.equal(object.rows[1].cells[object.columns[3].id], '');
+    assert.deepEqual(C.serializeTemplate(parsed.template), doc);
+});
+
+test('object tokens parse, select rows, and drive copy output', function () {
+    const template = {
+        id: 't', name: 'T', text: 'Hi {{Person.Name}} ({{Person.Role}}), call {{Person.Phone}} or {{ Person.Name }}.', sections: [], placeholders: [],
+        objects: [{
+            id: 'o1', name: 'Person', sectionId: null, allowEmpty: false, labelColumnId: 'c1',
+            columns: [
+                { id: 'c1', label: 'Name', type: 'text', format: '', textMode: 'free', options: [], allowEmpty: false },
+                { id: 'c2', label: 'Phone', type: 'text', format: '', textMode: 'free', options: [], allowEmpty: false },
+                { id: 'c3', label: 'Role', type: 'text', format: '', textMode: 'free', options: [], allowEmpty: false }
+            ],
+            rows: [{ id: 'r1', cells: { c1: 'Alice', c2: '555-0100', c3: 'Manager' } }, { id: 'r2', cells: { c1: 'Bob', c2: '555-0101', c3: 'Developer' } }]
+        }]
+    };
+    const info = C.parseTemplate(template);
+    assert.equal(info.occurrences.length, 4);
+    assert.equal(info.counts.get('c1'), 2);
+    const layout = C.getFormLayout(template, info.usedIds);
+    assert.deepEqual(layout.fields.map(function (f) { return f.label; }), ['Person.Name', 'Person.Phone', 'Person.Role']);
+    assert.equal(C.buildMessage(template, {}), 'Hi  (), call  or .');
+    assert.equal(C.buildMessage(template, { o1: 'r1' }), 'Hi Alice (Manager), call 555-0100 or Alice.');
+    assert.equal(C.buildMessage(template, { o1: 'r2' }), 'Hi Bob (Developer), call 555-0101 or Bob.');
+    assert.equal(C.getObjectRowLabel(template.objects[0], template.objects[0].rows[1]), 'Bob');
+});
+
+test('object token rename, delete, and label collision validation', function () {
+    const text = 'Hi {{Person.Name}} and {{ Person.Name }} and {{Person.Role}}';
+    assert.equal(C.replaceScopedTokenInText(text, 'Person', 'Name', 'Contact', 'Full name'), 'Hi {{Contact.Full name}} and {{Contact.Full name}} and {{Person.Role}}');
+    assert.equal(C.replaceScopedTokenInText(text, 'Person', 'Name', null, null), 'Hi  and  and {{Person.Role}}');
+    assert.equal(C.countScopedTokenOccurrences(text, 'Person', 'Name'), 2);
+    assert.equal(C.countScopedTokenOccurrences(text, 'Person', 'Role'), 1);
+    const template = {
+        placeholders: [{ label: 'Other', type: 'text' }],
+        objects: [{ id: 'o1', name: 'Person', columns: [{ id: 'c1', label: 'Name' }] }]
+    };
+    assert.match(C.getLabelError('Person', template), /object named/i);
+    assert.match(C.getLabelError('Person.Name', template), /object token/i);
+    assert.match(C.getObjectNameError('Other', template), /placeholder named/i);
+    assert.match(C.getObjectNameError('Person', template, 'o_other'), /already exists/i);
+    assert.match(C.getObjectNameError('Bad.Name', template), /can.t contain/i);
+    assert.equal(C.getColumnLabelError('Name', { columns: [{ id: 'c1', label: 'Name' }] }, 'c1'), '');
+    assert.match(C.getColumnLabelError('Name', { columns: [{ id: 'c1', label: 'Name' }] }, 'c_other'), /already exists/i);
+    assert.match(C.getColumnLabelError('Phone', { columns: [{ id: 'c1', label: 'Phone' }] }, 'c2'), /already exists/i);
+    assert.match(C.getColumnLabelError('A.B', { columns: [] }), /can.t contain/i);
+});
+
+test('portable object import validates columns, rows, labels, and cell values', function () {
+    const bad = {
+        name: 'Bad object', text: '', placeholders: [],
+        objects: [{
+            name: 'Person', labelColumn: 'Missing', allowEmpty: 'no',
+            columns: [
+                { label: 'Name', type: 'text' },
+                { label: 'Name', type: 'text' },
+                { label: 'Phone', type: 'wat' },
+                { label: 'Role', type: 'text', options: ['Yes'] },
+                { label: 'Bad.Dot', type: 'text' },
+                { label: 'Since', type: 'date' }
+            ],
+            rows: [
+                { Name: 'Alice', Phone: '1', Role: 'Maybe', 'Bad.Dot': 'x', Since: '2026-99-99', Extra: 'ignored' },
+                { Name: 'Alice', Since: '' },
+                { Name: '' }
+            ]
+        }]
+    };
+    const parsed = C.parseImportEntry(C.parseImportDocument(bad).entries[0]);
+    assert.equal(parsed.ok, false);
+    const all = parsed.errors.join(' | ');
+    assert.match(all, /labelColumn .*doesn.t match any column/i);
+    assert.match(all, /allowEmpty must be true or false/i);
+    assert.match(all, /column .*Name.* is duplicated/i);
+    assert.match(all, /type must be text, date, time, or datetime/i);
+    assert.match(all, /at least two options/i);
+    assert.match(all, /"\.`|"\."|contain/i);
+    assert.match(all, /not a valid date/i);
+    assert.ok(parsed.warnings.some(function (w) { return w.includes('unknown column') && w.includes('Extra'); }));
+});
+
+test('object data validation reports missing labels and required cells', function () {
+    const object = {
+        name: 'Person', columns: [{ id: 'c1', label: 'Name', type: 'text', textMode: 'free', options: [], allowEmpty: false }, { id: 'c2', label: 'Phone', type: 'text', textMode: 'free', options: [], allowEmpty: false }],
+        rows: [{ id: 'r1', cells: { c1: 'Alice', c2: '' } }, { id: 'r2', cells: { c1: 'Alice', c2: '555' } }, { id: 'r3', cells: { c1: '', c2: '555' } }]
+    };
+    const errors = C.getObjectDataErrors(object);
+    assert.ok(errors.some(function (e) { return e.includes('Phone') && e.includes('required'); }));
+    assert.ok(errors.some(function (e) { return e.includes('duplicate row label'); }));
+    assert.ok(errors.some(function (e) { return e.includes('row label column'); }));
+    assert.deepEqual(C.getObjectDataErrors({ columns: [], rows: [] }), ['Add at least one column.', 'Add at least one row.']);
+});

@@ -189,6 +189,128 @@
         };
     }
 
+    function isValidScopedName(label) {
+        if (typeof label !== 'string') return false;
+        const trimmed = label.trim();
+        if (!trimmed || trimmed.length > MAX_LABEL_LENGTH) return false;
+        if (/[.{}]/.test(trimmed)) return false;
+        if (/[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+        return true;
+    }
+
+    function sanitizeObjectColumn(raw) {
+        if (!isPlainObject(raw)) return null;
+        const label = typeof raw.label === 'string' ? raw.label.trim() : '';
+        if (!isValidScopedName(label)) return null;
+
+        const type = ['text', 'date', 'time', 'datetime'].indexOf(raw.type) !== -1 ? raw.type : 'text';
+        let textMode = 'free';
+        let options = [];
+        if (type === 'text' && raw.textMode === 'choices' && Array.isArray(raw.options)) {
+            const seenOptions = new Set();
+            for (let i = 0; i < raw.options.length; i++) {
+                if (typeof raw.options[i] !== 'string') continue;
+                let option = raw.options[i].trim();
+                if (!option) continue;
+                if (option.length > MAX_OPTION_LENGTH) option = option.slice(0, MAX_OPTION_LENGTH).trim();
+                const key = option.toLowerCase();
+                if (!option || seenOptions.has(key)) continue;
+                if (options.length >= MAX_OPTIONS) break;
+                seenOptions.add(key);
+                options.push(option);
+            }
+            if (options.length >= 2) textMode = 'choices';
+            else options = [];
+        }
+
+        let format = '';
+        if (type !== 'text') {
+            format = typeof raw.format === 'string' ? raw.format.trim().slice(0, 100) : '';
+            if (!format) format = DEFAULT_FORMATS[type];
+        }
+
+        return {
+            label: label,
+            type: type,
+            format: format,
+            textMode: textMode,
+            options: options,
+            allowEmpty: raw.allowEmpty === true
+        };
+    }
+
+    function sanitizeObject(raw, sectionIds, seenFieldNames, seenIds) {
+        if (!isPlainObject(raw)) return null;
+        const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+        if (!isValidScopedName(name)) return null;
+        const nameKey = name.toLowerCase();
+        if (seenFieldNames.has(nameKey)) return null;
+
+        const columns = [];
+        const columnLabels = new Set();
+        if (Array.isArray(raw.columns)) {
+            const limit = Math.min(raw.columns.length, 40);
+            for (let i = 0; i < limit; i++) {
+                const column = sanitizeObjectColumn(raw.columns[i]);
+                if (!column) continue;
+                const key = column.label.toLowerCase();
+                if (columnLabels.has(key)) continue;
+                columnLabels.add(key);
+                let id = isValidId(raw.columns[i].id) && !seenIds.has(raw.columns[i].id) ? raw.columns[i].id : genId('c');
+                while (seenIds.has(id)) id = genId('c');
+                seenIds.add(id);
+                columns.push({
+                    id: id,
+                    label: column.label,
+                    type: column.type,
+                    format: column.format,
+                    textMode: column.textMode,
+                    options: column.options,
+                    allowEmpty: column.allowEmpty
+                });
+            }
+        }
+        if (!columns.length) return null;
+
+        const columnIds = new Set(columns.map(function (c) { return c.id; }));
+        const labelColumnId = (typeof raw.labelColumnId === 'string' && columnIds.has(raw.labelColumnId)) ? raw.labelColumnId : columns[0].id;
+
+        const rows = [];
+        if (Array.isArray(raw.rows)) {
+            const limit = Math.min(raw.rows.length, 300);
+            for (let i = 0; i < limit; i++) {
+                const rawRow = raw.rows[i];
+                if (!isPlainObject(rawRow)) continue;
+                let rowId = isValidId(rawRow.id) && !seenIds.has(rawRow.id) ? rawRow.id : genId('r');
+                while (seenIds.has(rowId)) rowId = genId('r');
+                seenIds.add(rowId);
+                const rawCells = isPlainObject(rawRow.cells) ? rawRow.cells : {};
+                const cells = {};
+                for (let c = 0; c < columns.length; c++) {
+                    const rawValue = rawCells[columns[c].id];
+                    cells[columns[c].id] = typeof rawValue === 'string' ? rawValue : '';
+                }
+                rows.push({ id: rowId, cells: cells });
+            }
+        }
+        if (!rows.length) return null;
+
+        let objectIdValid = isValidId(raw.id) && !seenIds.has(raw.id) ? raw.id : genId('o');
+        while (seenIds.has(objectIdValid)) objectIdValid = genId('o');
+        seenIds.add(objectIdValid);
+        seenFieldNames.add(nameKey);
+
+        const sectionId = (typeof raw.sectionId === 'string' && sectionIds.has(raw.sectionId)) ? raw.sectionId : null;
+        return {
+            id: objectIdValid,
+            name: name,
+            sectionId: sectionId,
+            allowEmpty: raw.allowEmpty === true,
+            labelColumnId: labelColumnId,
+            columns: columns,
+            rows: rows
+        };
+    }
     function sanitizeTemplate(raw) {
         if (!isPlainObject(raw)) return null;
 
@@ -220,12 +342,23 @@
             }
         }
 
+        const objects = [];
+        const seenFieldNames = new Set(seenLabels);
+        if (Array.isArray(raw.objects)) {
+            const limit = Math.min(raw.objects.length, 50);
+            for (let i = 0; i < limit; i++) {
+                const object = sanitizeObject(raw.objects[i], sectionIds, seenFieldNames, seenIds);
+                if (object) objects.push(object);
+            }
+        }
+
         let id = isValidId(raw.id) ? raw.id : genId('t');
         return {
             id: id,
             name: cleanSingleLine(raw.name, MAX_TEMPLATE_NAME) || 'Untitled template',
             text: typeof raw.text === 'string' ? raw.text : '',
             placeholders: placeholders,
+            objects: objects,
             sections: sections,
             createdAt: finiteTimestamp(raw.createdAt, now),
             updatedAt: finiteTimestamp(raw.updatedAt, now)
@@ -266,6 +399,26 @@
         const placeholders = (template && Array.isArray(template.placeholders)) ? template.placeholders : [];
         const byLabel = new Map();
         for (let i = 0; i < placeholders.length; i++) byLabel.set(placeholders[i].label, placeholders[i]);
+        const objects = (template && Array.isArray(template.objects)) ? template.objects : [];
+        const objectByName = new Map();
+        for (let o = 0; o < objects.length; o++) objectByName.set(objects[o].name, objects[o]);
+
+        function resolveFieldId(label) {
+            const simple = byLabel.get(label);
+            if (simple) return simple.id;
+            const dot = label.indexOf('.');
+            if (dot > 0) {
+                const object = objectByName.get(label.slice(0, dot).trim());
+                if (object) {
+                    const columnLabel = label.slice(dot + 1).trim();
+                    const columns = Array.isArray(object.columns) ? object.columns : [];
+                    for (let c = 0; c < columns.length; c++) {
+                        if (columns[c].label === columnLabel) return columns[c].id;
+                    }
+                }
+            }
+            return null;
+        }
 
         const segments = [];
         const occurrences = [];
@@ -277,16 +430,16 @@
 
         while ((match = regex.exec(text)) !== null) {
             const label = match[1].trim();
-            const placeholder = label ? byLabel.get(label) : null;
-            if (!placeholder) continue; // Unknown tokens stay as literal text.
+            const fieldId = label ? resolveFieldId(label) : null;
+            if (!fieldId) continue; // Unknown tokens stay as literal text.
 
             if (match.index > lastIndex) {
                 segments.push({ type: 'text', text: text.slice(lastIndex, match.index) });
             }
-            segments.push({ type: 'placeholder', placeholderId: placeholder.id });
-            occurrences.push(placeholder.id);
-            usedIds.add(placeholder.id);
-            counts.set(placeholder.id, (counts.get(placeholder.id) || 0) + 1);
+            segments.push({ type: 'placeholder', placeholderId: fieldId });
+            occurrences.push(fieldId);
+            usedIds.add(fieldId);
+            counts.set(fieldId, (counts.get(fieldId) || 0) + 1);
             lastIndex = match.index + match[0].length;
         }
 
@@ -297,9 +450,15 @@
         return { segments: segments, occurrences: occurrences, usedIds: usedIds, counts: counts };
     }
 
-    function findUnknownTokens(text, placeholders) {
+    function findUnknownTokens(text, placeholders, objects) {
         const source = typeof text === 'string' ? text : '';
         const known = new Set((placeholders || []).map(function (p) { return p.label; }));
+        const objectList = Array.isArray(objects) ? objects : [];
+        for (let o = 0; o < objectList.length; o++) {
+            const object = objectList[o];
+            const columns = Array.isArray(object.columns) ? object.columns : [];
+            for (let c = 0; c < columns.length; c++) known.add(object.name + '.' + columns[c].label);
+        }
         const seen = new Set();
         const unknown = [];
         const regex = /\{\{([^{}\r\n]+)\}\}/g;
@@ -353,6 +512,232 @@
         return { groups: groups, fields: fields, numbers: numbers };
     }
 
+    // ==================== Objects / unified field helpers ====================
+
+    function getObjectRowLabel(object, row) {
+        if (!object || !row) return '';
+        const labelColumn = (object.columns || []).find(function (c) { return c.id === object.labelColumnId; }) || (object.columns || [])[0];
+        const value = labelColumn && row.cells ? row.cells[labelColumn.id] : '';
+        const trimmed = typeof value === 'string' ? value.trim() : '';
+        if (trimmed) return trimmed;
+        const index = (object.rows || []).indexOf(row);
+        return 'Row ' + (index >= 0 ? index + 1 : 1);
+    }
+
+    function getFieldToken(field) {
+        if (!field) return '';
+        if (field.kind === 'property') return '{{' + field.objectName + '.' + field.name + '}}';
+        return '{{' + field.label + '}}';
+    }
+
+    function makePropertyField(object, column) {
+        return {
+            id: column.id,
+            kind: 'property',
+            label: object.name + '.' + column.label,
+            name: column.label,
+            type: column.type,
+            format: column.format,
+            textMode: column.textMode,
+            options: column.options,
+            allowEmpty: column.allowEmpty,
+            sectionId: object.sectionId || null,
+            objectId: object.id,
+            objectName: object.name,
+            columnId: column.id
+        };
+    }
+
+    function getFieldCatalog(template) {
+        const fields = [];
+        const byId = new Map();
+        const placeholders = (template && Array.isArray(template.placeholders)) ? template.placeholders : [];
+        for (let i = 0; i < placeholders.length; i++) {
+            const field = Object.assign({}, placeholders[i], { kind: 'placeholder' });
+            fields.push(field);
+            byId.set(field.id, field);
+        }
+        const objects = (template && Array.isArray(template.objects)) ? template.objects : [];
+        for (let o = 0; o < objects.length; o++) {
+            const object = objects[o];
+            const columns = Array.isArray(object.columns) ? object.columns : [];
+            for (let c = 0; c < columns.length; c++) {
+                const field = makePropertyField(object, columns[c]);
+                fields.push(field);
+                byId.set(field.id, field);
+            }
+        }
+        return { fields: fields, byId: byId };
+    }
+
+    function getFormLayout(template, usedIds) {
+        const onlyUsed = usedIds instanceof Set;
+        const placeholders = (template && Array.isArray(template.placeholders)) ? template.placeholders : [];
+        const objects = (template && Array.isArray(template.objects)) ? template.objects : [];
+        const sections = (template && Array.isArray(template.sections)) ? template.sections : [];
+        const validSectionIds = new Set(sections.map(function (s) { return s.id; }));
+        const groups = [];
+
+        function belongsToSection(sectionId, sectionKey) {
+            const normalized = (sectionId && validSectionIds.has(sectionId)) ? sectionId : null;
+            return normalized === sectionKey;
+        }
+
+        function collectGroup(sectionKey, name, alwaysInclude) {
+            const fields = [];
+            for (let i = 0; i < placeholders.length; i++) {
+                const p = placeholders[i];
+                if (!belongsToSection(p.sectionId, sectionKey)) continue;
+                if (onlyUsed && !usedIds.has(p.id)) continue;
+                fields.push(Object.assign({}, p, { kind: 'placeholder' }));
+            }
+
+            const objectItems = [];
+            for (let o = 0; o < objects.length; o++) {
+                const object = objects[o];
+                if (!belongsToSection(object.sectionId, sectionKey)) continue;
+                const columns = (object.columns || [])
+                    .filter(function (column) { return !onlyUsed || usedIds.has(column.id); })
+                    .map(function (column) { return makePropertyField(object, column); });
+                if (onlyUsed && !columns.length) continue;
+                objectItems.push({ object: object, columns: columns });
+            }
+
+            if (fields.length || objectItems.length || alwaysInclude) {
+                groups.push({ sectionId: sectionKey, name: name, fields: fields, objects: objectItems });
+            }
+        }
+
+        collectGroup(null, null, false);
+        for (let s = 0; s < sections.length; s++) {
+            collectGroup(sections[s].id, sections[s].name, !onlyUsed);
+        }
+
+        const fieldsFlat = [];
+        const numbers = new Map();
+        groups.forEach(function (group) {
+            group.fields.forEach(function (field) {
+                fieldsFlat.push(field);
+                numbers.set(field.id, fieldsFlat.length);
+            });
+            group.objects.forEach(function (item) {
+                item.columns.forEach(function (field) {
+                    fieldsFlat.push(field);
+                    numbers.set(field.id, fieldsFlat.length);
+                });
+            });
+        });
+
+        return { groups: groups, fields: fieldsFlat, numbers: numbers };
+    }
+
+    function getRawFieldValue(template, field, values) {
+        const vals = values || {};
+        if (field && field.kind === 'property') {
+            const objects = (template && Array.isArray(template.objects)) ? template.objects : [];
+            const object = objects.find(function (o) { return o.id === field.objectId; });
+            if (!object) return '';
+            const rowId = vals[object.id];
+            if (!rowId) return '';
+            const row = (object.rows || []).find(function (r) { return r.id === rowId; });
+            if (!row || !row.cells) return '';
+            const value = row.cells[field.columnId];
+            return typeof value === 'string' ? value : '';
+        }
+        const value = vals[field.id];
+        return typeof value === 'string' ? value : '';
+    }
+
+    function scopedTokenRegex(objectName, columnLabel) {
+        return new RegExp('\\{\\{\\s*' + escapeRegExp(objectName) + '\\s*\\.\\s*' + escapeRegExp(columnLabel) + '\\s*\\}\\}', 'g');
+    }
+
+    function replaceScopedTokenInText(text, objectName, columnLabel, newObjectName, newColumnLabel) {
+        const source = typeof text === 'string' ? text : '';
+        return source.replace(scopedTokenRegex(objectName, columnLabel), function () {
+            return (newObjectName == null || newColumnLabel == null) ? '' : '{{' + newObjectName + '.' + newColumnLabel + '}}';
+        });
+    }
+
+    function countScopedTokenOccurrences(text, objectName, columnLabel) {
+        const source = typeof text === 'string' ? text : '';
+        const matches = source.match(scopedTokenRegex(objectName, columnLabel));
+        return matches ? matches.length : 0;
+    }
+
+    function getObjectNameError(rawName, template, excludeObjectId) {
+        const name = typeof rawName === 'string' ? rawName.trim() : '';
+        if (!name) return 'Enter an object name.';
+        if (name.length > MAX_LABEL_LENGTH) return 'Keep the object name to ' + MAX_LABEL_LENGTH + ' characters or fewer.';
+        if (/\./.test(name)) return 'Object names can\u2019t contain "." because it separates object and property tokens.';
+        if (/[{}]/.test(name)) return 'Object names can\u2019t contain { or }.';
+        if (/[\u0000-\u001f\u007f]/.test(name)) return 'Object names can\u2019t contain line breaks or control characters.';
+        const lower = name.toLowerCase();
+        const placeholders = (template && Array.isArray(template.placeholders)) ? template.placeholders : [];
+        if (placeholders.some(function (p) { return String(p.label).toLowerCase() === lower; })) {
+            return 'A placeholder named \u201c' + name + '\u201d already exists. Pick another object name.';
+        }
+        const objects = (template && Array.isArray(template.objects)) ? template.objects : [];
+        if (objects.some(function (o) { return o.id !== excludeObjectId && String(o.name).toLowerCase() === lower; })) {
+            return 'An object named \u201c' + name + '\u201d already exists.';
+        }
+        return '';
+    }
+
+    function getColumnLabelError(rawLabel, object, excludeColumnId) {
+        const label = typeof rawLabel === 'string' ? rawLabel.trim() : '';
+        if (!label) return 'Enter a column name.';
+        if (label.length > MAX_LABEL_LENGTH) return 'Keep the column name to ' + MAX_LABEL_LENGTH + ' characters or fewer.';
+        if (/\./.test(label)) return 'Column names can\u2019t contain "." because it separates object and property tokens.';
+        if (/[{}]/.test(label)) return 'Column names can\u2019t contain { or }.';
+        if (/[\u0000-\u001f\u007f]/.test(label)) return 'Column names can\u2019t contain line breaks or control characters.';
+        const lower = label.toLowerCase();
+        const columns = (object && Array.isArray(object.columns)) ? object.columns : [];
+        if (columns.some(function (c) { return c.id !== excludeColumnId && String(c.label).toLowerCase() === lower; })) {
+            return 'A column named \u201c' + label + '\u201d already exists in this object.';
+        }
+        return '';
+    }
+
+    function getObjectDataErrors(object) {
+        const errors = [];
+        if (!object) return ['Object is missing.'];
+        const columns = Array.isArray(object.columns) ? object.columns : [];
+        const rows = Array.isArray(object.rows) ? object.rows : [];
+        if (!columns.length) errors.push('Add at least one column.');
+        if (!rows.length) errors.push('Add at least one row.');
+        if (!errors.length) {
+            const labelColumn = columns.find(function (c) { return c.id === object.labelColumnId; }) || columns[0];
+            const seenLabels = new Map();
+            rows.forEach(function (row, rowIndex) {
+                const rowName = 'Row ' + (rowIndex + 1);
+                const labelValue = row && row.cells ? String(row.cells[labelColumn.id] || '').trim() : '';
+                if (!labelValue) {
+                    errors.push(rowName + ': fill the row label column \u201c' + labelColumn.label + '\u201d.');
+                } else {
+                    const key = labelValue.toLowerCase();
+                    if (seenLabels.has(key)) errors.push(rowName + ': duplicate row label \u201c' + labelValue + '\u201d.');
+                    else seenLabels.set(key, true);
+                }
+                columns.forEach(function (column) {
+                    const value = row && row.cells && typeof row.cells[column.id] === 'string' ? row.cells[column.id].trim() : '';
+                    const prefix = rowName + ' \u00b7 \u201c' + column.label + '\u201d';
+                    if (!value) {
+                        if (!column.allowEmpty) errors.push(prefix + ' is required.');
+                        return;
+                    }
+                    if (column.type === 'text') {
+                        if (column.textMode === 'choices' && (column.options || []).indexOf(value) === -1) {
+                            errors.push(prefix + ' must be one of its choices.');
+                        }
+                    } else if (!parseTemporalParts(column.type, value)) {
+                        errors.push(prefix + ' is not a valid ' + (column.type === 'datetime' ? 'date and time' : column.type) + '.');
+                    }
+                });
+            });
+        }
+        return errors;
+    }
     // ==================== Date / time formatting ====================
 
     function daysInMonth(year, month) {
@@ -514,9 +899,7 @@
 
     function buildMessage(template, values) {
         const info = parseTemplate(template);
-        const byId = new Map();
-        const placeholders = (template && Array.isArray(template.placeholders)) ? template.placeholders : [];
-        for (let i = 0; i < placeholders.length; i++) byId.set(placeholders[i].id, placeholders[i]);
+        const catalog = getFieldCatalog(template);
         const vals = values || {};
         let output = '';
 
@@ -526,9 +909,10 @@
                 output += segment.text;
                 continue;
             }
-            const placeholder = byId.get(segment.placeholderId);
-            if (!placeholder) continue;
-            const value = getFilledText(placeholder, vals[placeholder.id]);
+            const field = catalog.byId.get(segment.placeholderId);
+            if (!field) continue;
+            const raw = getRawFieldValue(template, field, vals);
+            const value = getFilledText(field, raw);
             if (value !== null) output += value;
         }
         return output;
@@ -541,13 +925,27 @@
         if (/[{}]/.test(label)) return 'Labels can\u2019t contain { or }.';
         if (/[\u0000-\u001f\u007f]/.test(label)) return 'Labels can\u2019t contain line breaks or control characters.';
 
-        const placeholders = (template && Array.isArray(template.placeholders)) ? template.placeholders : [];
         const lower = label.toLowerCase();
+        const placeholders = (template && Array.isArray(template.placeholders)) ? template.placeholders : [];
         for (let i = 0; i < placeholders.length; i++) {
             const p = placeholders[i];
             if (p.id === excludeId) continue;
             if (String(p.label).toLowerCase() === lower) {
                 return 'A placeholder named \u201c' + label + '\u201d already exists.';
+            }
+        }
+
+        const objects = (template && Array.isArray(template.objects)) ? template.objects : [];
+        for (let o = 0; o < objects.length; o++) {
+            const object = objects[o];
+            if (String(object.name).toLowerCase() === lower) {
+                return 'An object named \u201c' + label + '\u201d already exists. Pick another label.';
+            }
+            const columns = Array.isArray(object.columns) ? object.columns : [];
+            for (let c = 0; c < columns.length; c++) {
+                if ((object.name + '.' + columns[c].label).toLowerCase() === lower) {
+                    return 'That label is already used by the object token {{' + object.name + '.' + columns[c].label + '}}.';
+                }
             }
         }
         return '';
@@ -612,11 +1010,46 @@
                 sectionId: (p.sectionId && sectionMap.has(p.sectionId)) ? sectionMap.get(p.sectionId) : null
             };
         });
+        const objects = (Array.isArray(source.objects) ? source.objects : []).map(function (object) {
+            const columnMap = new Map();
+            const columns = object.columns.map(function (column) {
+                const id = genId('c');
+                columnMap.set(column.id, id);
+                return {
+                    id: id,
+                    label: column.label,
+                    type: column.type,
+                    format: column.format || '',
+                    textMode: column.textMode === 'choices' ? 'choices' : 'free',
+                    options: Array.isArray(column.options) ? column.options.slice() : [],
+                    allowEmpty: column.allowEmpty === true
+                };
+            });
+            const rows = object.rows.map(function (row) {
+                const cells = {};
+                object.columns.forEach(function (column) {
+                    const value = row.cells && typeof row.cells[column.id] === 'string' ? row.cells[column.id] : '';
+                    cells[columnMap.get(column.id)] = value;
+                });
+                return { id: genId('r'), cells: cells };
+            });
+            return {
+                id: genId('o'),
+                name: object.name,
+                sectionId: (object.sectionId && sectionMap.has(object.sectionId)) ? sectionMap.get(object.sectionId) : null,
+                allowEmpty: object.allowEmpty === true,
+                labelColumnId: columnMap.get(object.labelColumnId) || (columns[0] ? columns[0].id : null),
+                columns: columns,
+                rows: rows
+            };
+        });
+
         return {
             id: genId('t'),
             name: source.name,
             text: source.text,
             placeholders: placeholders,
+            objects: objects,
             sections: sections,
             createdAt: now,
             updatedAt: now
@@ -713,12 +1146,60 @@
             placeholders.push(out);
         }
 
+        const serializedObjects = [];
+        const rawObjects = (template && Array.isArray(template.objects)) ? template.objects : [];
+        for (let o = 0; o < rawObjects.length; o++) {
+            const object = rawObjects[o];
+            if (!isPlainObject(object)) continue;
+            const objectColumns = Array.isArray(object.columns) ? object.columns : [];
+            const objectRows = Array.isArray(object.rows) ? object.rows : [];
+            if (!objectColumns.length) continue;
+            const columnLabels = [];
+            const columnById = new Map();
+            const columnsOut = [];
+            for (let c = 0; c < objectColumns.length; c++) {
+                const column = objectColumns[c];
+                if (!isPlainObject(column)) continue;
+                const columnOut = { label: column.label, type: column.type };
+                if (column.type === 'text') {
+                    if (column.textMode === 'choices' && Array.isArray(column.options) && column.options.length >= 2) columnOut.options = column.options.slice();
+                } else if (column.type === 'date' || column.type === 'time' || column.type === 'datetime') {
+                    columnOut.format = column.format || DEFAULT_FORMATS[column.type];
+                }
+                if (column.allowEmpty === true) columnOut.allowEmpty = true;
+                columnsOut.push(columnOut);
+                columnLabels.push(column.label);
+                columnById.set(column.id, column);
+            }
+            const labelColumn = columnById.get(object.labelColumnId) || columnById.get(objectColumns[0].id) || null;
+            const sourceColumns = columnsOut.map(function (columnOut) {
+                return objectColumns.find(function (c) { return isPlainObject(c) && c.label === columnOut.label; }) || null;
+            });
+            const rowsOut = objectRows.map(function (row) {
+                const rowOut = {};
+                columnsOut.forEach(function (columnOut, index) {
+                    const sourceColumn = sourceColumns[index];
+                    const value = (row && row.cells && sourceColumn) ? row.cells[sourceColumn.id] : '';
+                    rowOut[columnOut.label] = typeof value === 'string' ? value : '';
+                });
+                return rowOut;
+            });
+            const objectOut = { name: cleanSingleLine(object.name, MAX_LABEL_LENGTH) || 'Object' };
+            if (object.sectionId && sectionNameById.has(object.sectionId)) objectOut.section = sectionNameById.get(object.sectionId);
+            if (object.allowEmpty === true) objectOut.allowEmpty = true;
+            objectOut.labelColumn = labelColumn ? labelColumn.label : columnLabels[0];
+            objectOut.columns = columnsOut;
+            objectOut.rows = rowsOut;
+            serializedObjects.push(objectOut);
+        }
+
         const document = {
             name: cleanSingleLine(template && template.name, MAX_TEMPLATE_NAME) || 'Untitled template',
             text: (template && typeof template.text === 'string') ? template.text : ''
         };
         if (sections.length) document.sections = sections;
         document.placeholders = placeholders;
+        if (serializedObjects.length) document.objects = serializedObjects;
         return document;
     }
 
@@ -788,6 +1269,278 @@
         return { ok: true, errors: [], warnings: warnings, template: template };
     }
 
+    function readPortableColumnSettings(rp, display, errors, warnings) {
+        const errorsBefore = errors.length;
+        const type = typeof rp.type === 'string' ? rp.type.trim() : '';
+        const typeOk = ['text', 'date', 'time', 'datetime'].indexOf(type) !== -1;
+        if (!typeOk) {
+            errors.push(display + ': type must be text, date, time, or datetime.');
+            return null;
+        }
+
+        let format = '';
+        let textMode = 'free';
+        let options = [];
+        let allowEmpty = false;
+
+        if (type === 'text') {
+            if (rp.options !== undefined && rp.options !== null) {
+                if (!Array.isArray(rp.options)) {
+                    errors.push(display + ': options must be a list of labels.');
+                } else if (rp.options.length < 2) {
+                    errors.push(display + ': needs at least two options, or omit options for free text.');
+                } else {
+                    const cleanOptions = [];
+                    const seenOptions = new Set();
+                    let optionsOk = true;
+                    for (let o = 0; o < rp.options.length; o++) {
+                        const option = rp.options[o];
+                        if (typeof option !== 'string') {
+                            errors.push(display + ': every option must be text.');
+                            optionsOk = false;
+                            continue;
+                        }
+                        const cleanOption = option.trim();
+                        if (!cleanOption) {
+                            errors.push(display + ': every option needs a label.');
+                            optionsOk = false;
+                            continue;
+                        }
+                        if (cleanOption.length > MAX_OPTION_LENGTH) {
+                            errors.push(display + ': option \u201c' + cleanOption.slice(0, 20) + '\u2026\u201d must be ' + MAX_OPTION_LENGTH + ' characters or fewer.');
+                            optionsOk = false;
+                            continue;
+                        }
+                        const key = cleanOption.toLowerCase();
+                        if (seenOptions.has(key)) {
+                            errors.push(display + ': option \u201c' + cleanOption + '\u201d is duplicated.');
+                            optionsOk = false;
+                            continue;
+                        }
+                        seenOptions.add(key);
+                        cleanOptions.push(cleanOption);
+                    }
+                    if (optionsOk && cleanOptions.length > MAX_OPTIONS) {
+                        errors.push(display + ': use ' + MAX_OPTIONS + ' options or fewer.');
+                        optionsOk = false;
+                    }
+                    if (optionsOk) {
+                        textMode = 'choices';
+                        options = cleanOptions;
+                    }
+                }
+            }
+        } else if (rp.format !== undefined && rp.format !== null) {
+            if (typeof rp.format !== 'string') {
+                errors.push(display + ': format must be text.');
+            } else {
+                const cleanFormat = rp.format.trim();
+                if (!cleanFormat) {
+                    format = DEFAULT_FORMATS[type];
+                    warnings.push(display + ': empty format replaced with the default \u201c' + DEFAULT_FORMATS[type] + '\u201d.');
+                } else if (cleanFormat.length > 100) {
+                    format = cleanFormat.slice(0, 100);
+                    warnings.push(display + ': format was shortened to 100 characters.');
+                } else {
+                    format = cleanFormat;
+                }
+            }
+        } else {
+            format = DEFAULT_FORMATS[type];
+        }
+
+        if (rp.allowEmpty !== undefined) {
+            if (typeof rp.allowEmpty !== 'boolean') {
+                errors.push(display + ': allowEmpty must be true or false.');
+            } else {
+                allowEmpty = rp.allowEmpty;
+            }
+        }
+
+        if (errors.length !== errorsBefore) return null;
+        return { type: type, format: format, textMode: textMode, options: options, allowEmpty: allowEmpty };
+    }
+
+    function parsePortableObject(rawObject, context) {
+        const errors = context.errors;
+        const warnings = context.warnings;
+        const errorsBefore = errors.length;
+        if (!isPlainObject(rawObject)) {
+            errors.push('Object ' + (context.index + 1) + ' must be an object.');
+            return null;
+        }
+
+        const name = typeof rawObject.name === 'string' ? rawObject.name.replace(/\s+/g, ' ').trim() : '';
+        const display = name ? 'Object \u201c' + name + '\u201d' : 'Object ' + (context.index + 1);
+        if (!name) {
+            errors.push(display + ': name is required.');
+        } else if (name.length > MAX_LABEL_LENGTH) {
+            errors.push('Object \u201c' + name.slice(0, 24) + '\u2026\u201d: name must be ' + MAX_LABEL_LENGTH + ' characters or fewer.');
+        } else if (/\./.test(name) || /[{}]/.test(name)) {
+            errors.push('Object \u201c' + name + '\u201d: name can\u2019t contain "." or { } characters.');
+        } else if (/[\u0000-\u001f\u007f]/.test(name)) {
+            errors.push('Object \u201c' + name + '\u201d: name can\u2019t contain line breaks or control characters.');
+        } else if (context.seenFieldNames.has(name.toLowerCase())) {
+            errors.push('Object \u201c' + name + '\u201d: name is already used by another placeholder or object.');
+        } else {
+            context.seenFieldNames.add(name.toLowerCase());
+        }
+
+        let sectionId = null;
+        if (rawObject.section !== undefined && rawObject.section !== null) {
+            if (typeof rawObject.section !== 'string') {
+                errors.push(display + ': section must be a section name.');
+            } else {
+                const cleanSection = cleanSingleLine(rawObject.section, MAX_SECTION_NAME);
+                if (cleanSection) {
+                    const section = context.findOrAddSection(cleanSection, true);
+                    if (section) sectionId = section.id;
+                }
+            }
+        }
+
+        let allowEmpty = false;
+        if (rawObject.allowEmpty !== undefined) {
+            if (typeof rawObject.allowEmpty !== 'boolean') errors.push(display + ': allowEmpty must be true or false.');
+            else allowEmpty = rawObject.allowEmpty;
+        }
+
+        const columns = [];
+        const seenColumns = new Set();
+        if (!Array.isArray(rawObject.columns) || !rawObject.columns.length) {
+            errors.push(display + ': add at least one column.');
+        } else {
+            for (let i = 0; i < rawObject.columns.length; i++) {
+                const rc = rawObject.columns[i];
+                const colTag = display + ', column ' + (i + 1);
+                if (!isPlainObject(rc)) {
+                    errors.push(colTag + ' must be an object.');
+                    continue;
+                }
+                const label = typeof rc.label === 'string' ? rc.label.trim() : '';
+                let labelOk = true;
+                if (!label) {
+                    errors.push(display + ', column ' + (i + 1) + ': label is required.');
+                    labelOk = false;
+                } else if (label.length > MAX_LABEL_LENGTH) {
+                    errors.push(display + ': column \u201c' + label.slice(0, 24) + '\u2026\u201d name must be ' + MAX_LABEL_LENGTH + ' characters or fewer.');
+                    labelOk = false;
+                } else if (/\./.test(label) || /[{}]/.test(label)) {
+                    errors.push(display + ': column \u201c' + label + '\u201d can\u2019t contain "." or { } characters.');
+                    labelOk = false;
+                } else if (/[\u0000-\u001f\u007f]/.test(label)) {
+                    errors.push(display + ': column \u201c' + label + '\u201d can\u2019t contain line breaks or control characters.');
+                    labelOk = false;
+                } else if (seenColumns.has(label.toLowerCase())) {
+                    errors.push(display + ': column \u201c' + label + '\u201d is duplicated.');
+                    labelOk = false;
+                } else {
+                    seenColumns.add(label.toLowerCase());
+                }
+
+                const colDisplay = labelOk && label ? 'Object \u201c' + (name || '') + '\u201d, column \u201c' + label + '\u201d' : colTag;
+                const settings = readPortableColumnSettings(rc, colDisplay, errors, warnings);
+                if (settings) {
+                    columns.push({
+                        id: genId('c'),
+                        label: label,
+                        type: settings.type,
+                        format: settings.format,
+                        textMode: settings.textMode,
+                        options: settings.options,
+                        allowEmpty: settings.allowEmpty
+                    });
+                }
+            }
+        }
+
+        let labelColumnId = columns.length ? columns[0].id : null;
+        if (rawObject.labelColumn !== undefined && rawObject.labelColumn !== null) {
+            if (typeof rawObject.labelColumn !== 'string' || !rawObject.labelColumn.trim()) {
+                errors.push(display + ': labelColumn must be a column name.');
+            } else {
+                const wanted = rawObject.labelColumn.trim().toLowerCase();
+                const match = columns.find(function (c) { return c.label.toLowerCase() === wanted; });
+                if (!match) errors.push(display + ': labelColumn \u201c' + rawObject.labelColumn.trim() + '\u201d doesn\u2019t match any column.');
+                else labelColumnId = match.id;
+            }
+        }
+
+        const rows = [];
+        if (!Array.isArray(rawObject.rows) || !rawObject.rows.length) {
+            errors.push(display + ': add at least one row.');
+        } else if (columns.length) {
+            const knownLabels = new Set(columns.map(function (c) { return c.label.toLowerCase(); }));
+            const seenRowLabels = new Map();
+            for (let r = 0; r < rawObject.rows.length; r++) {
+                const rr = rawObject.rows[r];
+                const rowTag = display + ', row ' + (r + 1);
+                if (!isPlainObject(rr)) {
+                    errors.push(rowTag + ' must be an object.');
+                    continue;
+                }
+                const cells = {};
+                columns.forEach(function (column) {
+                    const key = Object.keys(rr).find(function (k) { return k.toLowerCase() === column.label.toLowerCase(); });
+                    const rawValue = key === undefined ? undefined : rr[key];
+                    if (rawValue !== undefined && typeof rawValue !== 'string') {
+                        errors.push(rowTag + ': \u201c' + column.label + '\u201d must be text.');
+                        cells[column.id] = '';
+                        return;
+                    }
+                    const value = rawValue === undefined ? '' : rawValue.trim();
+                    if (!value) {
+                        if (!column.allowEmpty) errors.push(rowTag + ': \u201c' + column.label + '\u201d is required.');
+                        cells[column.id] = '';
+                        return;
+                    }
+                    if (column.type === 'text') {
+                        if (column.textMode === 'choices' && column.options.indexOf(value) === -1) {
+                            errors.push(rowTag + ': \u201c' + column.label + '\u201d must be one of its options.');
+                            cells[column.id] = '';
+                            return;
+                        }
+                    } else if (!parseTemporalParts(column.type, value)) {
+                        errors.push(rowTag + ': \u201c' + column.label + '\u201d is not a valid ' + (column.type === 'datetime' ? 'date and time' : column.type) + '.');
+                        cells[column.id] = '';
+                        return;
+                    }
+                    cells[column.id] = value;
+                });
+                Object.keys(rr).forEach(function (k) {
+                    if (!knownLabels.has(k.toLowerCase())) warnings.push(rowTag + ': unknown column \u201c' + k + '\u201d was ignored.');
+                });
+                rows.push({ id: genId('r'), cells: cells });
+            }
+
+            if (labelColumnId) {
+                const seenLabels = new Map();
+                rows.forEach(function (row, rowIndex) {
+                    const value = String(row.cells[labelColumnId] || '').trim();
+                    const labelColumn = columns.find(function (c) { return c.id === labelColumnId; });
+                    const rowName = display + ', row ' + (rowIndex + 1);
+                    if (!value) {
+                        if (labelColumn && labelColumn.allowEmpty) errors.push(rowName + ': fill the row label column \u201c' + labelColumn.label + '\u201d.');
+                    } else {
+                        const key = value.toLowerCase();
+                        if (seenLabels.has(key)) errors.push(rowName + ': duplicate row label \u201c' + value + '\u201d.');
+                        else seenLabels.set(key, true);
+                    }
+                });
+            }
+        }
+
+        if (errors.length !== errorsBefore) return null;
+        return {
+            id: genId('o'),
+            name: name,
+            sectionId: sectionId,
+            allowEmpty: allowEmpty,
+            labelColumnId: labelColumnId,
+            columns: columns,
+            rows: rows
+        };
+    }
     function parsePortableImportEntry(raw) {
         const errors = [];
         const warnings = [];
@@ -1008,6 +1761,28 @@
             }
         }
 
+        const normalizedObjects = [];
+        if (raw.objects !== undefined) {
+            if (!Array.isArray(raw.objects)) {
+                errors.push('objects must be a list of object definitions.');
+            } else if (raw.objects.length > 50) {
+                errors.push('Use 50 objects or fewer.');
+            } else {
+                const objectContext = {
+                    errors: errors,
+                    warnings: warnings,
+                    findOrAddSection: findOrAddSection,
+                    seenFieldNames: seenLabels,
+                    index: 0
+                };
+                for (let i = 0; i < raw.objects.length; i++) {
+                    objectContext.index = i;
+                    const object = parsePortableObject(raw.objects[i], objectContext);
+                    if (object) normalizedObjects.push(object);
+                }
+            }
+        }
+
         if (errors.length) {
             return { ok: false, errors: errors, warnings: warnings, template: null };
         }
@@ -1018,13 +1793,14 @@
             name: name,
             text: text,
             placeholders: normalizedPlaceholders,
+            objects: normalizedObjects,
             sections: sectionList,
             createdAt: now,
             updatedAt: now
         };
 
         const info = parseTemplate(template);
-        const unknown = findUnknownTokens(text, normalizedPlaceholders);
+        const unknown = findUnknownTokens(text, normalizedPlaceholders, normalizedObjects);
         if (unknown.length) {
             const shown = unknown.slice(0, 3).map(function (label) { return '{{' + label + '}}'; }).join(', ');
             warnings.push('Unlinked token' + (unknown.length === 1 ? '' : 's') + ': ' + shown + (unknown.length > 3 ? ' and ' + (unknown.length - 3) + ' more' : '') + ' \u2014 left as literal text unless matching placeholders are added.');
@@ -1064,6 +1840,16 @@
         findUnknownTokens: findUnknownTokens,
         getOrderedPlaceholders: getOrderedPlaceholders,
         getFillFields: getFillFields,
+        getObjectRowLabel: getObjectRowLabel,
+        getFieldToken: getFieldToken,
+        getFieldCatalog: getFieldCatalog,
+        getFormLayout: getFormLayout,
+        getRawFieldValue: getRawFieldValue,
+        replaceScopedTokenInText: replaceScopedTokenInText,
+        countScopedTokenOccurrences: countScopedTokenOccurrences,
+        getObjectNameError: getObjectNameError,
+        getColumnLabelError: getColumnLabelError,
+        getObjectDataErrors: getObjectDataErrors,
         formatTemporal: formatTemporal,
         getFormatPresets: getFormatPresets,
         getFilledText: getFilledText,
